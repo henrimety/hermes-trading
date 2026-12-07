@@ -27,6 +27,17 @@ Paper trading only. No orders are ever sent to a broker.
     uv run python -m hermes_trading.reflect --fallback   # deterministic reflection
     uv run python -m hermes_trading.reflect --hermes     # LLM reflection via `hermes` CLI
 
+## Dashboard (served by the worker)
+
+- **Live:** https://hermes-trading-production-a9660abc.up.railway.app
+- Read-only, stdlib HTTP server on the Railway-injected `$PORT`, started
+  automatically in persistent mode (not `--once`). Locally: `PORT=8090 uv run python -m hermes_trading.run` → http://localhost:8090
+- JSON API: `/api/status` (heartbeat + strategy + goal + score + equity curve),
+  `/api/trades` (last 50), `/api/hypotheses` (reflection log),
+  `/api/history` (strategy version history). Auto-refreshes every 15s.
+- The URL is public to anyone who has it (paper-trading data only, no
+  secrets). Remove with `railway domain delete 6223e8f0-91a3-4fe5-9d2c-94fceb1b25dc`.
+
 ## Entry engines (state/strategy.yaml → entry.indicator)
 
 - `momentum` — **active** (best of the validated battery): ROC(12) continuation

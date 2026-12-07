@@ -86,6 +86,10 @@ def main():
 
     print(f"Booting hermes-trading worker | asset={asset} | mode={mode}", flush=True)
 
+    if not args.once:
+        from . import web
+        web.start()
+
     from .loop import main_loop
     asyncio.run(main_loop(asset, once=args.once))
 

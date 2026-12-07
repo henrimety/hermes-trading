@@ -1,1 +1,5 @@
-{"ticks": 0, "trades_since_reflection": 0, "last_bar_ts": 0}
+{
+  "ticks": 2,
+  "trades_since_reflection": 0,
+  "last_bar_ts": 1796417700
+}
