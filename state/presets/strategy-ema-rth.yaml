@@ -1,0 +1,22 @@
+# EMA-RTH preset - the 9 EMA RTH strategy from the verified agent
+# (~/ema-rth-agent), adapted to percent stops. To activate, copy this over
+# state/strategy.yaml (or let the Hermes brain switch entry.indicator as a
+# one-variable reflection, which is the intended path).
+version: "01"
+entry:
+  indicator: ema_rth
+  direction: both
+stop_loss_pct: 50.0
+position_size_r: 0.2
+options:
+  moneyness_otm_pct: 2.5
+  min_dte: 21
+ema_rth:
+  ema_len: 9
+  htf_len: 9
+  use_htf: true
+  use_vwap: true
+  vwap_anchor: rth
+  no_lunch: true
+  direction: both
+  take_profit_rr: 2.0

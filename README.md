@@ -1,0 +1,84 @@
+# hermes-trading
+
+Self-improving paper-trading agent. A Python **worker** (this repo) pulls
+market data, takes paper trades, and logs every outcome; **Hermes** (the
+desktop agent) is the brain that periodically reflects on the outcomes and
+evolves the strategy — changing exactly ONE variable per cycle.
+
+Paper trading only. No orders are ever sent to a broker.
+
+## Current strategy lock (state/goal.yaml)
+
+- **Asset / instrument:** QQQ — single-leg long **options** (calls on long
+  signals, puts on short signals); signals computed on the underlying chart
+- **Contract selection:** ~2.5% OTM (25-delta proxy — the free feed has no
+  greeks), nearest expiry with **≥ 21 DTE** (skips weeklies/0DTE)
+- **Risk:** stop at **50% of premium**, TP at 2R (EMA-RTH engine), spend
+  **20% of equity** per trade → ~10% risk per trade
+- **Paper equity:** $500 (fractional contracts in paper; a real $500 account
+  can only buy whole contracts — usually zero or one)
+- **Goal:** +10% / 30d, max drawdown 8%, min Sharpe 1.2, reflect every 5
+  closed trades, one variable per reflection
+
+## Run locally
+
+    uv run python -m hermes_trading.run             # 24/7 loop (Ctrl+C stops)
+    uv run python -m hermes_trading.run --once      # single tick (smoke test)
+    uv run python -m hermes_trading.reflect --fallback   # deterministic reflection
+    uv run python -m hermes_trading.reflect --hermes     # LLM reflection via `hermes` CLI
+
+## Entry engines (state/strategy.yaml → entry.indicator)
+
+- `momentum` — **active** (best of the validated battery): ROC(12) continuation
+  with a session-VWAP side filter, 5m bars. QQQ 59d train/test: test avgR +0.27,
+  net positive on both splits after costs (`strategy_search.py`)
+- `ema_rth` — the verified 9 EMA RTH Pine port (5m bars, 15m EMA filter with
+  no lookahead, RTH-anchored VWAP, lunch filter, TV-emulator exit rule).
+  Preset: `state/presets/strategy-ema-rth.yaml`. NOTE: rejected out-of-sample
+  in the QQQ search (test avgR −0.40) — kept available for the brain to switch back
+- `ema_pullback` — 20/50 EMA trend-resume (2nd best, test avgR +0.25)
+- `rsi` — runbook v01: RSI(14) < threshold long entry, flat at RSI ≥ 50 (1m bars)
+
+Re-run the battery anytime: `uv run python strategy_search.py --symbol QQQ --days 59`
+(train/test split, costs included, honest verdicts — validated = positive avg R
+on BOTH splits with ≥ 15 test trades). Cross-check on SPY: it will show which
+edges are QQQ-specific.
+
+## State files (state/)
+
+- `goal.yaml` — operator-locked strategy target (scores are computed against this)
+- `strategy.yaml` — the live strategy; starts at v01, evolves via reflections
+- `history/v{NN}.yaml` — every prior strategy version (never overwritten)
+- `trades.jsonl` — one JSON line per closed paper trade
+- `hypotheses.jsonl` — one JSON line per reflection (what changed and why)
+- `position.json`, `equity.json`, `counters.json`, `heartbeat.json` — live worker state
+
+The worker reloads `strategy.yaml` every tick — an edit takes effect within
+60 seconds, no restart needed.
+
+## Railway ops
+
+    railway logs --lines 50                  # recent logs
+    railway logs --build                    # build logs
+    railway run python -m hermes_trading.reflect --fallback   # reflect inside the service
+    railway volume files download /strategy.yaml ./s.yaml    # read live state
+    railway volume files upload ./s.yaml /strategy.yaml       # write live state
+
+The state lives on a persistent volume (`hermes-trading-volume`, mounted at
+`/app/state`), so it survives restarts and redeploys — but a `railway up`
+push does NOT update state files on the volume (the volume shadows the
+image). Edit live state via `railway run` or `railway volume files upload`.
+
+On first boot in a fresh volume, `run.py` self-heals `goal.yaml` /
+`strategy.yaml` from `hermes_trading/defaults/`.
+
+## Honest caveats
+
+- Yahoo data is free and ~15-min delayed; option fills at the bid/ask mid
+  are a paper-mode approximation
+- The 25-delta target is a moneyness proxy; real delta varies with volatility
+- Paper fractional contracts keep risk math exact but overstate what a real
+  $500 account can do
+- `stop_loss_pct` means % of **premium** in options mode, % of price in
+  equity mode (goal.yaml has no `instrument:` key)
+- Backtest ≠ live. Not financial advice.

@@ -1,0 +1,17 @@
+{
+  "ts": "2026-12-06T22:26:59Z",
+  "asset": "QQQ",
+  "instrument": "options",
+  "mode": "paper",
+  "indicator": "momentum",
+  "interval": "5m",
+  "last_price": 654.5499877929688,
+  "rsi": null,
+  "position": null,
+  "equity": 500.0,
+  "closed_trades": 0,
+  "trades_since_reflection": 0,
+  "reflection_due": false,
+  "last_bar_ts": 1796417700,
+  "context": null
+}

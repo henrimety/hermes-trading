@@ -1,0 +1,24 @@
+version: "01"
+entry:
+  indicator: momentum
+  direction: both
+stop_loss_pct: 50.0        # % of option premium (worker-wide % convention)
+position_size_r: 0.2        # 20% of equity spent on premium -> ~10% risk/trade
+options:
+  moneyness_otm_pct: 2.5    # ~25-delta proxy (free feed has no greeks)
+  min_dte: 21               # skips weeklies/0DTE
+momentum:                   # best validated family (QQQ 5m search, after costs)
+  lookback: 12              # ROC(12) over 5m bars
+  roc_pct: 0.4              # require +/-0.4% move
+  use_vwap: true            # only same side of session VWAP
+  no_lunch: true
+  take_profit_rr: 2.0        # TP = 2x risk (premium)
+ema_rth:                    # original Pine strategy - available to the brain
+  ema_len: 9
+  htf_len: 9                # 15m EMA filter, fully-closed buckets only
+  use_htf: true
+  use_vwap: true
+  vwap_anchor: rth          # session VWAP anchored at 09:30 NY
+  no_lunch: true            # no entries 11:30-13:00 NY
+  direction: both
+  take_profit_rr: 2.0        # TP = 2x risk (premium)
