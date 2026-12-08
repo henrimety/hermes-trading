@@ -2,9 +2,10 @@
 
 Every tick (60s): fetch price data, evaluate the strategy in strategy.yaml
 (RSI or EMA-RTH engine), manage one paper position, log closed trades to
-state/trades.jsonl, write state/heartbeat.json. Per-adapter retries (3,
-exponential backoff). Circuit-breaks after 5 consecutive failed ticks.
-Schema violations halt immediately.
+log, write state/heartbeat.json. Per-adapter retries (3,
+exponential backoff). Backs off for 5 minutes after 5 consecutive failed
+ticks instead of exiting, so the dashboard stays up; schema violations
+halt immediately.
 """
 
 from __future__ import annotations
@@ -218,10 +219,16 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
     # manage the open option position on a fresh snapshot quote
     if pos is not None:
         spec = pos.get("option") or {}
-        quote = await _retry(lambda: options_adapter.fetch(
-            asset, last["close"], side=None,
-            expiry=spec.get("expiry"), strike=spec.get("strike"),
-            opt_type=spec.get("opt_type")), "options")
+        try:
+            quote = await _retry(lambda: options_adapter.fetch(
+                asset, last["close"], side=None,
+                expiry=spec.get("expiry"), strike=spec.get("strike"),
+                opt_type=spec.get("opt_type")), "options")
+        except Exception as e:
+            # A stale/illiquid chain must not take down the 24/7 worker or
+            # its dashboard; skip management and retry on the next tick.
+            print(f"[options] management skipped, will retry: {e}", flush=True)
+            return rsi_now
         mid = quote["mid"]
         if mid <= pos["stop_px"]:
             _close_position(pos, mid, "stop")
@@ -232,9 +239,13 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
         elif engine_exit:
             _close_position(pos, mid, "signal_exit")
     elif signal is not None:
-        quote = await _retry(lambda: options_adapter.fetch(
-            asset, last["close"], side=signal, otm_pct=otm_pct,
-            min_dte=min_dte), "options")
+        try:
+            quote = await _retry(lambda: options_adapter.fetch(
+                asset, last["close"], side=signal, otm_pct=otm_pct,
+                min_dte=min_dte), "options")
+        except Exception as e:
+            print(f"[options] entry skipped, will retry: {e}", flush=True)
+            return rsi_now
         mid = quote["mid"]
         equity = _read_json("equity.json", {"equity": 500.0}).get("equity", 500.0)
         contracts = (equity * spend_frac) / (mid * 100.0)
@@ -403,10 +414,17 @@ async def main_loop(asset, once=False):
             print(f"[tick] failure {failures}/{MAX_CONSECUTIVE_FAILURES}: "
                   f"{type(e).__name__}: {e}", flush=True)
             if failures >= MAX_CONSECUTIVE_FAILURES:
-                print("[fatal] circuit breaker tripped after "
-                      f"{MAX_CONSECUTIVE_FAILURES} consecutive failures - exiting",
-                      flush=True)
-                raise
+                if once:
+                    print("[fatal] circuit breaker tripped after "
+                          f"{MAX_CONSECUTIVE_FAILURES} consecutive failures",
+                          flush=True)
+                    raise
+                print(f"[warn] circuit breaker reached after "
+                      f"{MAX_CONSECUTIVE_FAILURES} failures; staying up and "
+                      f"retrying in 5 minutes", flush=True)
+                failures = 0
+                await asyncio.sleep(300)
+                continue
         if once:
             break
         await asyncio.sleep(TICK_SECONDS)
