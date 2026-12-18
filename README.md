@@ -32,9 +32,29 @@ Paper trading only. No orders are ever sent to a broker.
 - **Live:** https://hermes-trading-production-a9660abc.up.railway.app
 - Read-only, stdlib HTTP server on the Railway-injected `$PORT`, started
   automatically in persistent mode (not `--once`). Locally: `PORT=8090 uv run python -m hermes_trading.run` → http://localhost:8090
-- JSON API: `/api/status` (heartbeat + strategy + goal + score + equity curve),
-  `/api/trades` (last 50), `/api/hypotheses` (reflection log),
-  `/api/history` (strategy version history). Auto-refreshes every 15s.
+- The page shows data freshness (tick/bar age, LIVE/DELAYED/STALE/DOWN), paper
+  equity vs the +10% goal, the score with its three components (return /
+  drawdown / Sharpe), trade stats (win rate, avg/total R, profit factor,
+  best/worst, avg hold, peak/trough), the open position with its last mark and
+  unrealized P&L, the equity curve with a drawdown strip, the reflection log
+  (latest entries plus version archive), and the chat panel.
+- The chat answers instantly from live state (status, position, trades with R,
+  score, performance, drawdown, pace, strategy, risk, reflection, freshness,
+  best/worst trade). Unmatched questions queue for the Hermes brain and the
+  panel shows how long each has been waiting.
+- JSON API: `/api/status` (heartbeat, freshness, goal, strategy, extended
+  stats, score components, equity points, position/mark, reflection log vs
+  worker counter, history), `/api/trades` (last 50, oldest → newest, each with
+  a computed `r`), `/api/hypotheses` (reflection log), `/api/history`
+  (strategy version archive), `/api/chat`. Auto-refreshes every 15s.
+- The equity curve starts at the first trade's starting equity (derived from
+  the first close: equity_after − pnl), not the current equity.json value.
+  Trade R is derived from entry/exit/qty and the 50% premium stop; it is not
+  written back into trades.jsonl.
+- The dashboard computes "closed since last logged reflection" from
+  hypotheses.jsonl and flags it when that disagrees with the worker's
+  `trades_since_reflection` counter (a stuck counter shows as DUE + a warning
+  rather than silently reading 0/5).
 - The URL is public to anyone who has it (paper-trading data only, no
   secrets). Remove with `railway domain delete 6223e8f0-91a3-4fe5-9d2c-94fceb1b25dc`.
 

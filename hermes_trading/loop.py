@@ -230,6 +230,9 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
             print(f"[options] management skipped, will retry: {e}", flush=True)
             return rsi_now
         mid = quote["mid"]
+        pos["last_mark"] = round(mid, 4)
+        pos["last_mark_ts"] = _epoch()
+        _write_json("position.json", pos)
         if mid <= pos["stop_px"]:
             _close_position(pos, mid, "stop")
         elif pos.get("limit_px") is not None and mid >= pos["limit_px"]:
@@ -266,6 +269,8 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
                            "opt_type": quote["opt_type"],
                            "symbol": quote.get("asset")},
             }
+            pos["last_mark"] = round(mid, 4)
+            pos["last_mark_ts"] = _epoch()
             _write_json("position.json", pos)
             tp = f" TP {limit_px:.2f}" if limit_px else ""
             print(f"[trade] OPEN {signal} {quote.get('asset')} "

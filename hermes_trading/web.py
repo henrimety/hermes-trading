@@ -1,13 +1,14 @@
 """Read-only dashboard served by the worker itself.
 
-Shows the live paper-trading state straight from the volume: heartbeat,
-equity + curve, open position, strategy in force, goal progress and score,
-recent trades, and the reflection log. Stdlib-only HTTP server on a daemon
-thread; binds 0.0.0.0:$PORT (Railway injects PORT and routes the public
+Shows the live paper-trading state straight from the volume: heartbeat and
+data freshness, equity + curve, open position (with last mark), strategy in
+force, goal progress, per-trade R / win-rate / profit-factor stats, recent
+trades, the reflection log and the chat panel. Stdlib-only HTTP server on a
+daemon thread; binds 0.0.0.0:$PORT (Railway injects PORT and routes the public
 domain to it).
 
 Endpoints: / (dashboard page) · /api/status · /api/trades ·
-/api/hypotheses · /api/history
+/api/hypotheses · /api/history · /api/chat
 """
 
 from __future__ import annotations
@@ -16,16 +17,37 @@ import json
 import os
 import re
 import threading
+import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import yaml
 
 from . import score as score_mod
-from .loop import read_trades
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "state"
+
+EQUITY_START_FALLBACK = 500.0
+
+
+def _read_trades():
+    """All closed trades, oldest -> newest, from the live state directory."""
+    p = STATE / "trades.jsonl"
+    out = []
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    except OSError:
+        return out
+    return out
 
 
 def _read_json(name, default):
@@ -36,6 +58,11 @@ def _read_json(name, default):
 
 
 def _read_jsonl(name, limit=50):
+    """The last `limit` lines, returned oldest -> newest.
+
+    The trade/hypothesis logs only grow, so reading from the tail keeps the
+    dashboard and chat answers on recent entries even when the file is long.
+    """
     p = STATE / name
     out = []
     try:
@@ -44,13 +71,15 @@ def _read_jsonl(name, limit=50):
         return out
     for line in reversed(lines):
         line = line.strip()
-        if line:
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
+        if not line:
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
         if len(out) >= limit:
             break
+    out.reverse()
     return out
 
 
@@ -62,25 +91,243 @@ def _load_yaml(name):
         return {}
 
 
+def _parse_ts(ts):
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _fmt_ts(ts):
     if not ts:
         return ""
     from .engines import to_ny
+
     return to_ny(float(ts)).strftime("%m-%d %H:%M")
+
+
+def _equity_start(trades):
+    """Invested paper equity: the first close's equity minus that trade's pnl."""
+    if trades:
+        first = trades[0]
+        if first.get("equity_after") is not None and first.get("pnl") is not None:
+            return round(float(first["equity_after"]) - float(first["pnl"]), 2)
+    return _read_json("equity.json", {}).get("equity", EQUITY_START_FALLBACK)
+
+
+def _trade_r(t, stop_pct):
+    """Realized R = pnl / (entry premium x stop% x contracts x multiplier).
+
+    Options carry a fractional qty and a 100x multiplier; the stop is a
+    percentage of premium, so this matches the worker's risk math.
+    """
+    entry = t.get("entry_px")
+    qty = t.get("qty")
+    if entry is None or qty is None:
+        return None
+    mult = 100.0 if t.get("instrument") == "option" else 1.0
+    risk = abs(float(entry)) * (float(stop_pct) / 100.0) * mult * float(qty)
+    if risk <= 0:
+        return None
+    return round(float(t.get("pnl", 0.0)) / risk, 3)
+
+
+def _annotate(trades, stop_pct):
+    out = []
+    for t in trades:
+        t = dict(t)
+        t["r"] = _trade_r(t, stop_pct)
+        out.append(t)
+    return out
+
+
+def _equity_points(trades):
+    start = _equity_start(trades)
+    pts = [{"eq": start, "ts": None, "label": "open"}]
+    for t in trades:
+        if t.get("equity_after") is not None:
+            pts.append({"eq": round(float(t["equity_after"]), 2),
+                        "ts": t.get("closed"), "label": t.get("reason") or ""})
+    return pts
+
+
+def _equity_curve(trades):
+    return [p["eq"] for p in _equity_points(trades)]
+
+
+def _trade_summary(t):
+    if not t:
+        return "n/a"
+    o = t.get("option") or {}
+    r = t.get("r")
+    return (f"{t.get('side')} {o.get('symbol', t.get('asset', ''))} "
+            f"{t.get('reason') or ''} ${float(t.get('pnl') or 0):+.2f}"
+            + (f" (R {float(r):+.2f})" if r is not None else ""))
+
+
+def _trade_stats(trades, goal, stop_pct, equity_now=None):
+    annotated = _annotate(trades, stop_pct)
+    pnls = [float(t.get("pnl") or 0) for t in annotated]
+    rs = [float(t["r"]) for t in annotated if t.get("r") is not None]
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p < 0]
+    start = _equity_start(annotated)
+    if equity_now is None:
+        equity_now = (annotated[-1].get("equity_after") if annotated
+                      else _read_json("equity.json", {}).get("equity", start))
+    points = _equity_points(annotated)
+    peak = max((p["eq"] for p in points), default=start)
+    trough = min((p["eq"] for p in points), default=start)
+    holds = []
+    for t in annotated:
+        if t.get("opened") and t.get("closed"):
+            holds.append((float(t["closed"]) - float(t["opened"])) / 3600.0)
+    worst = min(annotated, key=lambda t: float(t.get("pnl") or 0), default=None)
+    best = max(annotated, key=lambda t: float(t.get("pnl") or 0), default=None)
+    return {
+        "n_trades": len(annotated),
+        # score inputs (sum of per-trade returns, as score.py defines them)
+        "realized_return": round(score_mod.realized_return(annotated), 6),
+        "max_drawdown": round(score_mod.max_drawdown(annotated), 6),
+        "sharpe": round(score_mod.sharpe(annotated), 4),
+        "score": round(score_mod.score(annotated, goal), 4),
+        # account / trade stats
+        "equity_start": round(float(start), 2),
+        "equity_now": round(float(equity_now), 2),
+        "equity_return": round(float(equity_now) / float(start) - 1.0, 6) if start else 0.0,
+        "net_pnl": round(sum(pnls), 2),
+        "wins": len(wins),
+        "losses": len(losses),
+        "win_rate": round(len(wins) / len(annotated), 4) if annotated else 0.0,
+        "avg_r": round(sum(rs) / len(rs), 3) if rs else 0.0,
+        "total_r": round(sum(rs), 3),
+        "profit_factor": (round(sum(wins) / abs(sum(losses)), 3)
+                          if losses and sum(wins) > 0 else None),
+        "best_r": round(max(rs), 3) if rs else None,
+        "worst_r": round(min(rs), 3) if rs else None,
+        "best_pnl": round(max(pnls), 2) if pnls else None,
+        "worst_pnl": round(min(pnls), 2) if pnls else None,
+        "avg_hold_h": round(sum(holds) / len(holds), 1) if holds else None,
+        "peak_equity": round(float(peak), 2),
+        "trough_equity": round(float(trough), 2),
+        "worst_trade": _trade_summary(worst),
+        "best_trade": _trade_summary(best),
+    }
+
+
+def _score_parts(trades, goal):
+    ret = score_mod.realized_return(trades)
+    mdd = score_mod.max_drawdown(trades)
+    sh = score_mod.sharpe(trades)
+    target = float(goal.get("target_return_30d", 0.05)) or 0.05
+    max_dd = float(goal.get("max_drawdown", 0.08)) or 0.08
+    min_sh = float(goal.get("min_sharpe", 1.2)) or 1.2
+    r_score = max(-1.0, min(1.0, ret / target))
+    dd_score = max(-1.0, min(1.0, 1.0 - mdd / max_dd))
+    sh_score = max(-1.0, min(1.0, sh / min_sh))
+    composite = 0.5 * r_score + 0.25 * dd_score + 0.25 * sh_score
+    if ret <= float(goal.get("failure_below", -0.04)):
+        composite = min(composite, -0.85)
+    composite = max(-1.0, min(1.0, composite))
+    return {"r": round(r_score, 4), "dd": round(dd_score, 4),
+            "sh": round(sh_score, 4), "composite": round(composite, 4)}
+
+
+def _freshness(hb):
+    now = time.time()
+    hb_age = None
+    if hb.get("ts"):
+        hb_age = _parse_ts(hb.get("ts"))
+        if hb_age is not None:
+            hb_age = max(0.0, now - hb_age)
+    bar_age = None
+    if hb.get("last_bar_ts"):
+        bar_age = max(0.0, now - float(hb["last_bar_ts"]))
+    stale = (not hb) or (hb_age is not None and hb_age > 900) or \
+        (bar_age is not None and bar_age > 900)
+    return {
+        "heartbeat_age_s": round(hb_age, 1) if hb_age is not None else None,
+        "bar_age_s": round(bar_age, 1) if bar_age is not None else None,
+        "stale": bool(stale),
+        "now": now,
+    }
+
+
+def _position_info(pos):
+    if not pos:
+        return None
+    o = pos.get("option") or {}
+    mult = float(pos.get("multiplier") or 100.0)
+    qty = float(pos.get("qty") or 0.0)
+    entry = float(pos.get("entry_px") or 0.0)
+    stop = float(pos.get("stop_px") or 0.0)
+    limit = pos.get("limit_px")
+    limit = float(limit) if limit is not None else None
+    mark = pos.get("last_mark")
+    mark_age = None
+    unreal = None
+    if mark is not None and pos.get("last_mark_ts") is not None:
+        mark_age = max(0.0, time.time() - float(pos["last_mark_ts"]))
+        unreal = (float(mark) - entry) * qty * mult
+    risk = (entry - stop) * qty * mult if stop else None
+    open_age = (max(0.0, time.time() - float(pos["entry_ts"]))
+                if pos.get("entry_ts") else None)
+    return {
+        "side": pos.get("side"),
+        "symbol": o.get("symbol"),
+        "opt_type": o.get("opt_type"),
+        "strike": o.get("strike"),
+        "expiry": o.get("expiry"),
+        "qty": qty,
+        "entry_px": entry,
+        "stop_px": stop,
+        "limit_px": limit,
+        "indicator": pos.get("indicator"),
+        "mark": round(float(mark), 4) if mark is not None else None,
+        "mark_age_s": round(mark_age, 1) if mark_age is not None else None,
+        "unrealized": round(unreal, 2) if unreal is not None else None,
+        "risk_to_stop": round(risk, 2) if risk is not None else None,
+        "to_tp": round((limit - entry) * qty * mult, 2) if limit else None,
+        "open_age_s": round(open_age, 1) if open_age is not None else None,
+        "entry_ts": pos.get("entry_ts"),
+    }
+
+
+def _reflection_info(trades, hb, goal):
+    hyps = _read_jsonl("hypotheses.jsonl", 50)
+    last = hyps[-1] if hyps else None
+    last_ts = _parse_ts(last.get("ts")) if last else None
+    since = sum(1 for t in trades
+                if last_ts is None or float(t.get("closed") or 0) > last_ts)
+    every = int(goal.get("reflection_every", 5) or 5)
+    counter = int(hb.get("trades_since_reflection", 0) or 0)
+    return {
+        "due": bool(hb.get("reflection_due")) or since >= every,
+        "trades_since": since,
+        "counter": counter,
+        "every": every,
+        "last": last,
+        "last_ts": last_ts,
+        "logged": len(hyps),
+        "counter_mismatch": counter != since,
+    }
 
 
 def status_payload():
     hb = _read_json("heartbeat.json", {})
     goal = _load_yaml("goal.yaml")
     strategy = _load_yaml("strategy.yaml")
-    trades = read_trades()
-    stats = {
-        "realized_return": round(score_mod.realized_return(trades), 6),
-        "max_drawdown": round(score_mod.max_drawdown(trades), 6),
-        "sharpe": round(score_mod.sharpe(trades), 4),
-        "score": round(score_mod.score(trades, goal), 4),
-        "n_trades": len(trades),
-    }
+    trades = _read_trades()
+    stop_pct = float(strategy.get("stop_loss_pct", 50.0))
+    annotated = _annotate(trades, stop_pct)
+    equity_now = hb.get("equity")
+    if equity_now is None and annotated:
+        equity_now = annotated[-1].get("equity_after")
+    stats = _trade_stats(annotated, goal, stop_pct, equity_now)
     indicator = (strategy.get("entry") or {}).get("indicator", "rsi")
     engine_cfg = strategy.get(indicator) or {}
     history = []
@@ -97,6 +344,7 @@ def status_payload():
             history.append({
                 "version": data.get("version", m.group(1)),
                 "indicator": (data.get("entry") or {}).get("indicator", "?"),
+                "file": f.name,
             })
     return {
         "heartbeat": hb,
@@ -111,23 +359,15 @@ def status_payload():
             "options": strategy.get("options") or {},
         },
         "stats": stats,
-        "equity_curve": _equity_curve(trades),
+        "score_parts": _score_parts(annotated, goal),
+        "equity_curve": _equity_curve(annotated),
+        "equity_points": _equity_points(annotated),
+        "position": _position_info(hb.get("position")),
         "history": history,
-        "reflection": {
-            "due": hb.get("reflection_due", False),
-            "trades_since": hb.get("trades_since_reflection", 0),
-            "every": goal.get("reflection_every", 5),
-        },
+        "reflection": _reflection_info(annotated, hb, goal),
+        "freshness": _freshness(hb),
+        "server_now": time.time(),
     }
-
-
-def _equity_curve(trades):
-    start = _read_json("equity.json", {}).get("equity", 500.0)
-    curve = [start]
-    eq = []
-    for t in trades:
-        eq.append(t.get("equity_after"))
-    return [start] + [e for e in eq if e is not None]
 
 
 # ---------------------------------------------------------------------------
@@ -174,21 +414,55 @@ def _answer(text):
     hb = s["heartbeat"]
     stats = s["stats"]
 
+    def rfmt(x):
+        return "-" if x is None else f"{float(x):+.2f}"
+
     def hits(*words):
         # word-boundary match - substring matching lets 'hi' hide in 'think'
         return sum(1 for w in words if re.search(r"\b" + re.escape(w) + r"\b", t))
 
+    def engine_desc(e):
+        parts = []
+        if e.get("lookback"):
+            parts.append(f"ROC lookback {e['lookback']}")
+        if e.get("roc_pct") is not None:
+            parts.append(f"ROC {e['roc_pct']}%")
+        if e.get("ema_len"):
+            parts.append(f"ema{e['ema_len']}" +
+                         (f" / htf{e['htf_len']}" if e.get("htf_len") else ""))
+        if e.get("threshold") is not None:
+            parts.append(f"RSI {e['threshold']}")
+        parts.append(f"VWAP {'on' if e.get('use_vwap') else 'off'}")
+        if e.get("no_lunch") is not None:
+            parts.append(f"no-lunch {'on' if e['no_lunch'] else 'off'}")
+        if e.get("take_profit_rr") is not None:
+            parts.append(f"TP {e['take_profit_rr']}R")
+        return ", ".join(parts) if parts else "no engine params"
+
+    def trade_line(t):
+        r = t.get("r")
+        return (f"  {t.get('side')} {((t.get('option') or {}).get('symbol') or t.get('asset', ''))} - "
+                f"{t.get('reason') or ''} - R {rfmt(r)} - pnl ${float(t.get('pnl') or 0):+.2f}")
+
     rules = [
         (("help", "what can you", "commands"), _ans_help),
         (("hi", "hello", "hey", "yo"), _ans_help),
+        (("how am i doing", "performance", "how are we", "status update"), _ans_performance),
+        (("best trade", "top trade", "best winner"), _ans_best),
+        (("worst trade", "bottom trade", "worst loser"), _ans_worst),
+        (("drawdown", "max dd", "max drawdown", "dd"), _ans_drawdown),
+        (("fresh", "data delay", "data stale", "stale", "heartbeat age", "how old is"), _ans_fresh),
+        (("r multiple", "avg r", "r math", "risk multiple", "what is r"), _ans_r),
+        (("pace", "on track", "per 30d", "30d", "annualized"), _ans_pace),
+        (("reflection due", "overdue", "reflect", "hypothesis", "learn", "evolve", "version"), _ans_reflect),
+        (("today", "today's trade", "today's trades"), _ans_today),
         (("status", "heartbeat", "how is", "how's", "alive", "running"), _ans_status),
         (("position", "holding", "open trade", "current trade"), _ans_position),
         (("trades", "trade history", "pnl", "profit", "loss", "losses"), _ans_trades),
-        (("score", "sharpe", "drawdown", "performance", "return"), _ans_score),
+        (("score", "sharpe", "return"), _ans_score),
         (("goal", "target"), _ans_goal),
         (("why", "reason", "picked", "chose", "chosen", "best"), _ans_why),
         (("strategy", "engine", "momentum", "rsi", "ema", "indicator"), _ans_strategy),
-        (("reflect", "hypothesis", "learn", "evolve", "version"), _ans_reflect),
         (("risk", "sizing", "size", "stop", "position size"), _ans_risk),
         (("real", "broker", "live", "money", "api key"), _ans_paper),
         (("who", "what are you", "your name"), _ans_who),
@@ -205,82 +479,213 @@ def _answer(text):
 
 
 def _ans_help(s, hb, stats):
-    return ("I'm this bot's console - I answer instantly from the live state.\n"
-            "Try: 'status' - 'position' - 'trades' - 'score' - 'strategy' - "
-            "'why momentum' - 'goal' - 'risk' - 'reflection'.\n"
+    return ("I'm this bot's console - instant answers from the live state.\n"
+            "Try: 'status' - 'position' - 'trades' - 'score' - 'performance' - "
+            "'drawdown' - 'strategy' - 'why momentum' - 'goal' - 'risk' - "
+            "'reflection' - 'freshness'.\n"
             "Anything else gets queued for the Hermes brain, which replies on "
             "its next cycle (about every 30 minutes).")
 
 
 def _ans_status(s, hb, stats):
     pos = "flat" if hb.get("position") is None else hb["position"]["side"]
-    return (f"alive - last tick {hb.get('ts')}\n"
+    age = s.get("freshness", {}).get("heartbeat_age_s")
+    age_txt = "?" if age is None else f"{age / 60:.1f}m"
+    refl = s.get("reflection", {})
+    return (f"alive - last tick {hb.get('ts')} (data {age_txt} old)\n"
             f"asset {hb.get('asset')} {hb.get('instrument')} (paper) - "
             f"engine {hb.get('indicator')} on {hb.get('interval')} bars\n"
             f"price {round(hb.get('last_price') or 0, 2)} - RSI {hb.get('rsi')}\n"
             f"position: {pos} - equity ${hb.get('equity')}\n"
-            f"{stats['n_trades']} closed trades - reflection in "
-            f"{s['reflection']['trades_since']}/{s['reflection']['every']}")
+            f"{stats['n_trades']} closed trades - reflection "
+            f"{refl.get('trades_since', 0)}/{refl.get('every', 5)} since the last "
+            f"logged reflection (worker counter "
+            f"{refl.get('counter', 0)}/{refl.get('every', 5)})")
+
+
+def _ans_performance(s, hb, stats):
+    tgt = float(s["goal"].get("target_return_30d", 0.10))
+    max_dd = float(s["goal"].get("max_drawdown", 0.08))
+    parts = s.get("score_parts", {})
+    return (f"equity ${stats['equity_now']:,.2f} ({stats['equity_return'] * 100:+.2f}% "
+            f"since ${stats['equity_start']:,.0f}) - {stats['n_trades']} closed trades, "
+            f"{stats['wins']}W/{stats['losses']}L, WR {stats['win_rate'] * 100:.1f}%, "
+            f"net ${stats['net_pnl']:+.2f}\n"
+            f"avg R {stats['avg_r']:+.2f} - total R {stats['total_r']:+.2f} - "
+            f"profit factor "
+            f"{stats['profit_factor'] if stats['profit_factor'] is not None else 'n/a'}\n"
+            f"score {stats['score']:+.2f} - return part {parts.get('r', 0):+.2f}, "
+            f"drawdown part {parts.get('dd', 0):+.2f}, sharpe part "
+            f"{parts.get('sh', 0):+.2f}\n"
+            f"max drawdown {stats['max_drawdown'] * 100:.2f}% vs "
+            f"{max_dd * 100:.0f}% goal - "
+            + ("DRAWDOWN BEYOND THE GOAL" if stats["max_drawdown"] > max_dd else "within the drawdown limit"))
+
+
+def _ans_drawdown(s, hb, stats):
+    max_dd = float(s["goal"].get("max_drawdown", 0.08))
+    peak = stats["peak_equity"]
+    dd_now = (stats["equity_now"] / peak - 1.0) if peak else 0.0
+    return (f"max drawdown {stats['max_drawdown'] * 100:.2f}% vs "
+            f"{max_dd * 100:.0f}% goal\n"
+            f"equity ${stats['equity_now']:,.2f} - peak ${peak:,.2f} - "
+            f"trough ${stats['trough_equity']:,.2f} - now {dd_now * 100:.2f}% "
+            f"below peak\n"
+            f"worst trade: {stats['worst_trade']}")
+
+
+def _ans_fresh(s, hb, stats):
+    fr = s.get("freshness", {})
+    ha, ba = fr.get("heartbeat_age_s"), fr.get("bar_age_s")
+    ha_txt = "?" if ha is None else f"{ha / 60:.1f}m"
+    ba_txt = "?" if ba is None else f"{ba / 60:.1f}m"
+    return (f"worker tick {ha_txt} old - last closed bar {ba_txt} old - "
+            f"{'STALE' if fr.get('stale') else 'fresh'}\n"
+            f"data source: free delayed feeds (~15 min) - paper only, no live orders")
+
+
+def _ans_r(s, hb, stats):
+    if stats["n_trades"] == 0:
+        return "no closed trades yet - R needs at least one closed trade."
+    return (f"R = pnl / risk at the stop (50% of premium), so a full stop-out "
+            f"is -1R\n"
+            f"avg R {stats['avg_r']:+.2f} over {stats['n_trades']} trades - "
+            f"total {stats['total_r']:+.2f}R - best {stats['best_r']:+.2f}, "
+            f"worst {stats['worst_r']:+.2f}")
+
+
+def _ans_pace(s, hb, stats):
+    tgt = float(s["goal"].get("target_return_30d", 0.10))
+    trades = _read_trades()
+    first = float(trades[0]["closed"]) if trades and trades[0].get("closed") else None
+    days = max(0.0, (time.time() - first) / 86400.0) if first else 0.0
+    pace = stats["equity_return"] * 100 / days * 30 if days > 0 else 0.0
+    return (f"equity ${stats['equity_now']:,.2f} ({stats['equity_return'] * 100:+.2f}% "
+            f"since ${stats['equity_start']:,.0f}) over {days:.1f} days\n"
+            f"simple pace: {pace:+.1f}% per 30d vs +{tgt * 100:.0f}% goal - "
+            f"short sample, not a forecast")
+
+
+def _ans_reflect(s, hb, stats):
+    r = s.get("reflection", {})
+    last = r.get("last")
+    if not last:
+        return (f"no reflections logged yet - the first happens after "
+                f"{r.get('every', 5)} closed trades. {r.get('trades_since', 0)} "
+                f"closed since the start.")
+    if last.get("variable"):
+        what = f"{last['variable']} {last.get('old')} -> {last.get('new')}"
+    else:
+        what = last.get("reason") or "no change"
+    tail = f" - {last['expected']}" if last.get("expected") else ""
+    warn = ""
+    if r.get("counter_mismatch") and r.get("trades_since", 0) >= r.get("every", 5):
+        warn = ("\nWARNING: the worker counter disagrees with the log "
+                f"({r.get('counter')}/{r.get('every')} vs "
+                f"{r.get('trades_since')} since the last logged entry) - "
+                "the reflection trigger may be stuck.")
+    return (f"last logged reflection: {last.get('ts')} - {what}{tail}\n"
+            f"{r.get('trades_since', 0)} closed since then / every "
+            f"{r.get('every', 5)} - "
+            f"{'DUE' if r.get('due') else 'not due'}\n"
+            f"worker counter: {r.get('counter', 0)}/{r.get('every', 5)}{warn}")
 
 
 def _ans_position(s, hb, stats):
-    p = hb.get("position")
-    if p is None:
+    p = s.get("position")
+    if not p:
         return "flat - no open paper position."
-    o = p.get("option") or {}
-    tp = f" - TP {round(p['limit_px'], 2)}" if p.get("limit_px") else ""
-    return (f"{p['side']} {o.get('symbol', '')} - {round(p['qty'], 3)} contracts "
-            f"@ {round(p['entry_px'], 2)}\nSL {round(p['stop_px'], 2)}{tp} - "
-            f"entered {_fmt_ts(p.get('entry_ts'))}")
+    tag = "bullish" if p.get("side") == "long" else "bearish"
+    lines = [f"{tag} {p.get('symbol', '')} - {float(p.get('qty') or 0):.3f} contracts "
+             f"@ {float(p.get('entry_px') or 0):.2f} ({p.get('opt_type') or 'option'})"]
+    if p.get("mark") is not None:
+        lines.append(f"mark {float(p['mark']):.2f} - unrealized "
+                     f"${float(p['unrealized'] or 0):+.2f}" +
+                     (f" (mark {float(p['mark_age_s']) / 60:.1f}m old)"
+                      if p.get("mark_age_s") is not None else ""))
+    else:
+        lines.append("mark pending")
+    if p.get("limit_px") is not None:
+        lines.append(f"SL {float(p.get('stop_px') or 0):.2f} - TP {float(p['limit_px']):.2f}")
+    else:
+        lines.append(f"SL {float(p.get('stop_px') or 0):.2f} - TP none")
+    lines.append(f"risk to stop ${float(p.get('risk_to_stop') or 0):.2f}" +
+                 (f" - to TP ${float(p['to_tp']):.2f}" if p.get("to_tp") is not None else ""))
+    lines.append(f"entered {_fmt_ts(p.get('entry_ts'))}" +
+                 (f" - open {float(p['open_age_s']) / 3600:.1f}h"
+                  if p.get("open_age_s") is not None else ""))
+    return "\n".join(lines)
+
+
+def _ans_today(s, hb, stats):
+    trades = _read_trades()
+    cutoff = time.time() - 86400
+    today = [t for t in trades if t.get("closed") and float(t["closed"]) >= cutoff]
+    if not today:
+        return "no trades closed in the last 24h."
+    net = sum(float(t.get("pnl") or 0) for t in today)
+    lines = [f"{len(today)} trade(s) closed in the last 24h - net ${net:+.2f}"]
+    for t in today[-5:]:
+        lines.append(trade_line(t))
+    return "\n".join(lines)
+
+
+def _ans_best(s, hb, stats):
+    return f"best trade: {stats['best_trade']}"
+
+
+def _ans_worst(s, hb, stats):
+    return f"worst trade: {stats['worst_trade']}"
 
 
 def _ans_trades(s, hb, stats):
     trades = _read_jsonl("trades.jsonl", 100)[::-1]
     if not trades:
         return "no closed trades yet - the market is closed; entries resume at the next RTH session."
-    net = sum(t.get("pnl", 0) for t in trades)
-    lines = [f"{stats['n_trades']} closed trades - net ${round(net, 2)} - "
-             f"WR {stats and round(100 * sum(1 for t in trades if t.get('pnl', 0) > 0) / len(trades), 1)}%"]
-    for t in trades[:3]:
-        o = t.get("option") or {}
-        lines.append(f"  {t['side']} {o.get('symbol', t.get('instrument', ''))} - "
-                     f"{t.get('reason')} - r {t.get('r')} - pnl ${t.get('pnl')}")
+    net = sum(float(t.get("pnl") or 0) for t in trades)
+    lines = [f"{stats['n_trades']} closed trades - net ${net:+.2f} - "
+             f"WR {stats['win_rate'] * 100:.1f}% - avg R {stats['avg_r']:+.2f}"]
+    for t in trades[:5]:
+        lines.append(trade_line(t))
     return "\n".join(lines)
 
 
 def _ans_score(s, hb, stats):
     return (f"score {stats['score']:+.2f} in [-1, +1]\n"
-            f"return {stats['realized_return'] * 100:+.2f}% vs target "
-            f"{s['goal'].get('target_return_30d', 0.10) * 100:+.0f}%\n"
+            f"return {stats['realized_return'] * 100:+.2f}% (sum of trade "
+            f"returns) vs target "
+            f"{float(s['goal'].get('target_return_30d', 0.10)) * 100:+.0f}%\n"
             f"drawdown {stats['max_drawdown'] * 100:.2f}% vs max "
-            f"{s['goal'].get('max_drawdown', 0.08) * 100:.0f}%\n"
-            f"sharpe {stats['sharpe']:.2f} vs min {s['goal'].get('min_sharpe', 1.2)}")
+            f"{float(s['goal'].get('max_drawdown', 0.08)) * 100:.0f}%\n"
+            f"sharpe {stats['sharpe']:.2f} vs min "
+            f"{float(s['goal'].get('min_sharpe', 1.2)):.1f}\n"
+            f"equity {stats['equity_return'] * 100:+.2f}% since "
+            f"${stats['equity_start']:,.0f}")
 
 
 def _ans_goal(s, hb, stats):
     g = s["goal"]
-    return (f"goal: +{g.get('target_return_30d', 0.10) * 100:.0f}% per 30d with "
-            f"Sharpe >= {g.get('min_sharpe', 1.2)}\nfailure: "
-            f"{g.get('max_drawdown', 0.08) * 100:.0f}% drawdown\n"
+    return (f"goal: +{float(g.get('target_return_30d', 0.10)) * 100:.0f}% per 30d with "
+            f"Sharpe >= {float(g.get('min_sharpe', 1.2)):.1f}\nfailure: "
+            f"{float(g.get('max_drawdown', 0.08)) * 100:.0f}% drawdown\n"
             f"every {g.get('reflection_every', 5)} closed trades the brain "
-            f"changes exactly ONE variable\nprogress: {stats['realized_return'] * 100:+.2f}% "
-            f"realized on {stats['n_trades']} trades")
+            f"changes exactly ONE variable\nprogress: "
+            f"{stats['equity_return'] * 100:+.2f}% equity on {stats['n_trades']} "
+            f"trades")
 
 
 def _ans_strategy(s, hb, stats):
     st = s["strategy"]
     e = st.get("engine") or {}
-    extra = ""
-    if e.get("lookback"):
-        extra = f" - lookback {e['lookback']}, roc {e.get('roc_pct')}%, vwap filter {'on' if e.get('use_vwap') else 'off'}"
-    elif e.get("ema_len"):
-        extra = f" - ema{e['ema_len']}, htf{e.get('htf_len')}, vwap {'on' if e.get('use_vwap') else 'off'}"
-    return (f"v{st['version']} - {st['indicator']} engine ({st.get('direction') or 'both'} directions){extra}\n"
+    return (f"v{st['version']} - {st['indicator']} engine "
+            f"({st.get('direction') or 'both'} directions) - "
+            f"{engine_desc(e)}\n"
             f"stop {st.get('stop_loss_pct')}% of premium - TP "
             f"{(e.get('take_profit_rr') or 2)}R - spend "
             f"{(st.get('position_size_r') or 0) * 100:.0f}% of equity\n"
-            f"options: ~{s['strategy']['options'].get('moneyness_otm_pct', 2.5)}% OTM "
-            f"(~25 delta), min {s['strategy']['options'].get('min_dte', 21)} DTE")
+            f"options: ~{st.get('options', {}).get('moneyness_otm_pct', 2.5)}% "
+            f"OTM (~25 delta), min "
+            f"{st.get('options', {}).get('min_dte', 21)} DTE")
 
 
 def _ans_why(s, hb, stats):
@@ -296,27 +701,15 @@ def _ans_why(s, hb, stats):
             "to falsify it with live data.")
 
 
-def _ans_reflect(s, hb, stats):
-    hyps = _read_jsonl("hypotheses.jsonl", 5)
-    if not hyps:
-        return ("no reflections yet - the first happens after "
-                f"{s['reflection']['every']} closed trades. current count: "
-                f"{s['reflection']['trades_since']}.")
-    h = hyps[0]
-    if h.get("variable"):
-        return (f"latest hypothesis: {h['variable']} {h.get('old')} -> {h.get('new')} "
-                f"({h.get('expected', '')})\nmode {h.get('mode')} - "
-                f"{len(hyps)} logged in state/hypotheses.jsonl")
-    return f"latest reflection: {h.get('reason', 'no change')} - {len(hyps)} logged."
-
-
 def _ans_risk(s, hb, stats):
     st = s["strategy"]
+    e = st.get("engine") or {}
     return (f"spend {(st.get('position_size_r') or 0) * 100:.0f}% of the $500 paper "
             f"equity on premium per trade\nstop at {st.get('stop_loss_pct')}% of "
             f"premium -> about 10% of equity risked per trade\n"
-            f"single-leg long options only (defined risk), TP 2R, flatten at "
-            f"session close\nno overnight holds, no real orders - paper only")
+            f"single-leg long options only (defined risk), TP "
+            f"{(e.get('take_profit_rr') or 2)}R, flatten at session close\n"
+            f"no overnight holds, no real orders - paper only")
 
 
 def _ans_paper(s, hb, stats):
@@ -340,141 +733,488 @@ PAGE = r"""<!DOCTYPE html>
 <title>hermes-trading</title>
 <style>
 :root{--bg:#0b0e14;--card:#121722;--border:#1f2735;--fg:#e6edf3;--muted:#8b98a9;
---green:#3fb950;--red:#f85149;--blue:#58a6ff;--accent:#d29922}
+--green:#3fb950;--red:#f85149;--blue:#58a6ff;--accent:#d29922;--amber:#d29922}
 *{box-sizing:border-box;margin:0}
-body{background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;padding:24px}
+body{background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;padding:22px;max-width:1280px;margin:0 auto}
 h1{font-size:18px;font-weight:600}h1 span{color:var(--muted);font-weight:400}
-.grid{display:grid;gap:14px;margin-top:18px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px}
-.card h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
-.big{font-size:30px;font-weight:700}
+h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
+.grid{display:grid;gap:14px;margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+.grid.main{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;min-width:0}
+.card.wide{margin-top:14px}
+.big{font-size:28px;font-weight:700;line-height:1.15}
+.big.sm{font-size:22px}
 .sub{color:var(--muted);font-size:12px;margin-top:4px}
-.kv{display:flex;justify-content:space-between;padding:3px 0;font-size:13px}
-.kv b{color:var(--muted);font-weight:400}
-.pos{font-size:16px;font-weight:600}
+.pos{font-size:16px;font-weight:700}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{color:var(--muted);text-align:left;font-weight:400;padding:4px 6px;border-bottom:1px solid var(--border)}
-td{padding:4px 6px;border-bottom:1px solid var(--border)}
-.g{color:var(--green)}.r{color:var(--red)}
+th{color:var(--muted);text-align:left;font-weight:400;padding:5px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:5px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
+tr:hover td{background:#151b27}
+.g{color:var(--green)}.r{color:var(--red)}.muted{color:var(--muted)}
 .bar{height:6px;background:var(--border);border-radius:3px;margin-top:8px;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--accent)}
-.pill{display:inline-block;padding:1px 8px;border:1px solid var(--border);border-radius:99px;font-size:11px;color:var(--muted)}
-.spark{width:100%;height:56px;margin-top:6px}
-footer{color:var(--muted);font-size:11px;margin-top:18px}
+.bar i{display:block;height:100%;background:var(--accent);transition:width .3s}
+.pill{display:inline-block;padding:2px 9px;border:1px solid var(--border);border-radius:99px;font-size:11px;color:var(--muted);letter-spacing:.04em}
+.pill.live{color:var(--green);border-color:#1d3b26}
+.pill.delayed{color:var(--amber);border-color:#3b321d}
+.pill.stale,.pill.down{color:var(--red);border-color:#3b1d1d}
+.statusbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px;color:var(--muted)}
+.statusbar .right{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.banner{display:none;margin-top:12px;padding:10px 12px;border-radius:8px;font-size:13px;border:1px solid}
+.banner.show{display:block}
+.banner.warn{border-color:#3b321d;background:#1d1a10;color:#e3c87a}
+.banner.err{border-color:#3b1d1d;background:#1d1214;color:#f0a8a2}
+.mini{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:2px 0}
+.mini span{color:var(--muted)}
+.minis{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;margin-top:10px}
+.minis .mini b{font-variant-numeric:tabular-nums}
+.comp{margin-top:8px}
+.comptop{display:flex;justify-content:space-between;font-size:12px}
+.czbar{position:relative;height:6px;background:var(--border);border-radius:3px;margin:4px 0 2px}
+.czfill{position:absolute;top:0;bottom:0}
+.czfill.g{background:var(--green)}.czfill.r{background:var(--red)}
+.compval{font-size:11px;color:var(--muted)}
+.contrib{font-size:11px;color:var(--muted);margin-top:8px;border-top:1px solid var(--border);padding-top:6px}
+.spark{width:100%;height:auto;display:block}
+.tooltip{position:absolute;pointer-events:none;background:#0b0e14;border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:11px;white-space:nowrap;z-index:5;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
+.chip{background:var(--border);border:1px solid var(--border);border-radius:99px;padding:3px 10px;font-size:11.5px;color:var(--fg);cursor:pointer}
+.chip:hover{border-color:var(--accent)}
+.chip.on{background:#2a2417;border-color:var(--accent)}
+#chatlog{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px;padding:4px 2px}
+.bubble{max-width:82%;border-radius:10px;padding:8px 12px;font-size:13px;white-space:pre-wrap;line-height:1.45}
+.bubble.user{align-self:flex-end;background:var(--border);margin-left:auto}
+.bubble.bot,.bubble.brain{align-self:flex-start;background:#0e131d;border:1px solid var(--border)}
+.btag{font-size:10px;letter-spacing:.04em}
+.btag.blue{color:var(--blue)}.btag.muted{color:var(--muted)}
+.queued{font-size:11px;color:var(--amber);margin:-4px 0 0 12px}
+#chatform{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#chatin{flex:1;min-width:200px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:9px 11px;font:inherit}
+#send{background:var(--accent);border:0;border-radius:8px;padding:9px 16px;color:#111;font-weight:600;cursor:pointer}
+#sendmsg{font-size:11.5px;color:var(--muted);flex:1 0 100%}
+.scroll{overflow-x:auto}
+footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
+.warnline{font-size:11.5px;color:var(--amber);margin-top:6px}
 </style></head><body>
 <h1>hermes-trading <span id="subtitle">- loading</span></h1>
-<div class="grid">
- <div class="card"><h2>paper equity</h2><div class="big" id="equity">-</div>
-  <div class="sub" id="eqsub">-</div><div class="bar"><i id="goalbar" style="width:0%"></i></div>
-  <div class="sub" id="goalsub">-</div></div>
- <div class="card"><h2>score vs goal</h2><div class="big" id="score">-</div>
-  <div class="kv"><b>return / target</b><span id="k-ret">-</span></div>
-  <div class="kv"><b>drawdown / max</b><span id="k-dd">-</span></div>
-  <div class="kv"><b>sharpe / min</b><span id="k-sh">-</span></div></div>
- <div class="card"><h2>position</h2><div class="pos" id="pos">flat</div>
-  <div id="posdetail" class="sub"></div></div>
- <div class="card"><h2>strategy</h2><div class="pos" id="engine">-</div>
-  <div id="stratdetail" class="sub"></div></div>
+<div class="statusbar">
+  <div class="right">
+    <span class="pill" id="statuspill">loading</span>
+    <span id="statusline">-</span>
+  </div>
+  <div class="right">
+    <span class="pill" id="reflectionpill">reflection -</span>
+    <span id="refreshline">auto-refresh 15s</span>
+  </div>
 </div>
-<div class="grid" style="grid-template-columns:1fr 1fr;margin-top:14px">
- <div class="card"><h2>equity curve</h2><svg class="spark" id="curve" preserveAspectRatio="none" viewBox="0 0 100 40"></svg></div>
- <div class="card"><h2>reflection loop</h2><div id="reflect" class="sub">-</div>
-  <div id="hypo" style="margin-top:8px"></div></div>
-</div>
-<div class="card" style="margin-top:14px"><h2>recent trades</h2>
-<table><thead><tr><th>closed</th><th>side</th><th>instrument</th><th>entry&rarr;exit</th><th>reason</th><th>r</th><th>pnl</th></tr></thead>
-<tbody id="trades"><tr><td colspan="7" class="sub">none yet</td></tr></tbody></table></div>
-<div class="card" style="margin-top:14px"><h2>chat</h2>
-<div id="chatlog" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:8px"></div>
-<div style="display:flex;gap:6px;flex-wrap:wrap" id="chips"></div>
-<div style="display:flex;gap:8px;margin-top:8px">
-<input id="chatin" placeholder="ask the bot anything..." style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:8px 10px">
-<button id="send" style="background:var(--accent);border:0;border-radius:8px;padding:8px 16px;color:#111;font-weight:600;cursor:pointer">send</button>
-</div>
-<div class="sub" style="margin-top:6px">instant answers from live state - anything else queues for the Hermes brain (replies on its next cycle, about every 30 minutes)</div>
-</div>
-<footer>paper trading only - no real orders - data ~15min delayed (free feeds) - auto-refresh 15s</footer>
-<script>
-const $=id=>document.getElementById(id);
-const fmt=(x,d=2)=>x==null?'-':Number(x).toFixed(d);
-const usd=x=>x==null?'-':(x<0?'-$':'$')+Math.abs(x).toFixed(2);
-const CHIPS=['status','position','trades','score','strategy','why momentum?','risk','help'];
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function renderChat(msgs){
- const log=$('chatlog');if(!log)return;
- log.innerHTML=(msgs||[]).map(m=>{
-  const role=m.role||'user';
-  const tag=role==='brain'?'<span style="color:var(--blue)">[brain]</span>':role==='bot'?'<span style="color:var(--muted)">[console]</span>':'';
-  const align=role==='user'?'margin-left:auto;background:var(--border)':'background:var(--card);border:1px solid var(--border)';
-  return `<div style="max-width:80%;border-radius:10px;padding:8px 12px;white-space:pre-wrap;font-size:13px;${align}">${tag}${tag?' ':''}${esc(m.text||'')}</div>`;
- }).join('')||'<div class="sub">no messages yet - say hi</div>';
- log.scrollTop=log.scrollHeight;}
-async function refreshChat(){try{renderChat(await jget('/api/chat'))}catch(e){}}
-async function sendChat(t){
- t=(t||$('chatin').value).trim();if(!t)return;
- $('chatin').value='';
- try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});
-  const j=await r.json();
-  if(j.error){alert(j.error);return}
-  refreshChat();
- }catch(e){alert('send failed: '+e.message)}}
+<div class="banner" id="banner"></div>
 
-function spark(el,vals){
- if(!vals||vals.length<2){el.innerHTML='';return}
- const mn=Math.min(...vals),mx=Math.max(...vals),rg=(mx-mn)||1;
- const pts=vals.map((v,i)=>`${(i/(vals.length-1)*100).toFixed(2)},${(38-((v-mn)/rg)*36).toFixed(2)}`).join(' ');
- const up=vals[vals.length-1]>=vals[0];
- el.innerHTML=`<polyline points="${pts}" fill="none" stroke="${up?'#3fb950':'#f85149'}" stroke-width="1.6"/>`;}
-async function jget(u){const r=await fetch(u);return r.json()}
-async function tick(){
- try{
-  const s=await jget('/api/status'), hb=s.heartbeat||{};
-  $('subtitle').textContent=`- ${hb.asset||''} ${hb.instrument||''} options - ${hb.mode||''} - ${hb.ts||''}`;
-  $('equity').textContent=usd(hb.equity);
-  const eq0=500, tgt=0.10;
-  const ret=(s.stats.realized_return*100);
-  $('eqsub').textContent=`${s.stats.n_trades} closed trades - realized ${ret>=0?'+':''}${ret.toFixed(2)}%`;
-  $('goalbar').style.width=Math.max(0,Math.min(100,ret/(tgt*100)*100))+'%';
-  $('goalsub').textContent=`target +${tgt*100}% / 30d - ${Math.max(0,ret/(tgt*100)*100).toFixed(0)}% of the way`;
-  const sc=s.stats.score;
-  $('score').innerHTML=`<span class="${sc>=0?'g':'r'}">${sc>=0?'+':''}${sc.toFixed(2)}</span>`;
-  $('k-ret').textContent=`${(s.stats.realized_return*100).toFixed(2)}% / +10%`;
-  $('k-dd').textContent=`${(s.stats.max_drawdown*100).toFixed(2)}% / 8%`;
-  $('k-sh').textContent=`${fmt(s.stats.sharpe)} / ${s.goal.min_sharpe}`;
-  const p=hb.position;
-  if(p){$('pos').innerHTML=`<span class="${p.side==='long'?'g':'r'}">${p.side.toUpperCase()}</span>`;
-   const o=p.option||{};
-   $('posdetail').innerHTML=`${o.symbol||''}<br>${fmt(p.qty,3)}ct @ ${fmt(p.entry_px)} | SL ${fmt(p.stop_px)}${p.limit_px?' | TP '+fmt(p.limit_px):''}`;}
-  else{$('pos').textContent='flat';$('posdetail').textContent='no open paper position';}
-  $('engine').textContent=`${s.strategy.indicator} v${s.strategy.version}`;
-  const e=s.strategy.engine||{}, o=s.strategy.options||{};
-  $('stratdetail').innerHTML=
-   (e.lookback?`lookback ${e.lookback}, roc ${e.roc_pct}%, vwap ${e.use_vwap?'on':'off'}<br>`:'')+
-   (e.ema_len?`ema${e.ema_len} / htf${e.htf_len}, vwap ${e.use_vwap?'on':'off'}<br>`:'')+
-   `stop ${s.strategy.stop_loss_pct}% of premium - tp ${e.take_profit_rr||2}R - spend ${s.strategy.position_size_r*100}%<br>`+
-   `~${o.moneyness_otm_pct}% OTM, min ${o.min_dte} DTE`;
-  spark($('curve'),s.equity_curve);
-  $('reflect').textContent=s.reflection.due?'DUE - next brain cycle will reflect':
-   `${s.reflection.trades_since}/${s.reflection.every} trades since last reflection`;
-  const hy=await jget('/api/hypotheses');
-  $('hypo').innerHTML=hy.length?hy.slice(0,4).map(h=>`<div class="sub">${h.variable?h.variable+' '+h.old+'→'+h.new+' ('+(h.expected||h.reason||'')+')':h.reason||''}</div>`).join(''):'<div class="sub">no reflections yet</div>';
-  const tr=await jget('/api/trades');
-  $('trades').innerHTML=tr.length?tr.slice(0,15).map(t=>{
-   const o=t.option||{};
-   return `<tr><td>${new Date((t.closed||0)*1000).toLocaleString()}</td>
-   <td class="${t.side==='long'?'g':'r'}">${t.side}</td>
-   <td>${o.symbol||t.instrument||''}</td>
-   <td>${fmt(t.entry_px)}→${fmt(t.exit_px)}</td><td>${t.reason||''}</td>
-   <td class="${(t.r||0)>=0?'g':'r'}">${fmt(t.r)}</td>
-   <td class="${(t.pnl||0)>=0?'g':'r'}">${usd(t.pnl)}</td></tr>`}).join(''):
-   '<tr><td colspan="7" class="sub">no closed trades yet</td></tr>';
- }catch(e){$('subtitle').textContent='- dashboard error: '+e.message}
+<div class="grid">
+  <div class="card">
+    <h2>paper equity</h2>
+    <div class="big" id="equity">-</div>
+    <div class="sub" id="eqsub">-</div>
+    <div class="bar"><i id="goalbar" style="width:0%"></i></div>
+    <div class="sub" id="goalsub">-</div>
+  </div>
+  <div class="card">
+    <h2>score vs goal</h2>
+    <div class="big" id="score">-</div>
+    <div class="sub">composite [-1,+1] - 0.5 return / 0.25 drawdown / 0.25 sharpe</div>
+    <div id="scoreparts" style="margin-top:8px"></div>
+  </div>
+  <div class="card">
+    <h2>trade stats</h2>
+    <div class="big sm" id="statsbig">-</div>
+    <div class="sub" id="statssub">-</div>
+    <div class="minis" id="statsminis"></div>
+  </div>
+  <div class="card">
+    <h2>position</h2>
+    <div class="pos" id="pos">flat</div>
+    <div class="sub" id="posdetail">no open paper position</div>
+  </div>
+  <div class="card">
+    <h2>strategy</h2>
+    <div class="pos" id="engine">-</div>
+    <div class="sub" id="stratdetail">-</div>
+  </div>
+  <div class="card">
+    <h2>reflection loop</h2>
+    <div class="big sm" id="reflect">-</div>
+    <div class="sub" id="reflectsub">-</div>
+    <div class="bar"><i id="reflectbar" style="width:0%"></i></div>
+    <div id="hypo" class="sub" style="margin-top:8px">-</div>
+  </div>
+</div>
+
+<div class="grid main">
+  <div class="card">
+    <h2>equity curve <span class="muted" style="text-transform:none;letter-spacing:0">(USD, open + closed trades)</span></h2>
+    <div id="chartwrap" style="position:relative"><div class="sub">building chart...</div></div>
+    <div class="sub" id="chartlegend" style="margin-top:4px"></div>
+  </div>
+  <div class="card">
+    <h2>reflection log</h2>
+    <div id="histolog" class="sub">no reflections logged yet</div>
+    <div id="versionlog" class="sub" style="margin-top:8px"></div>
+  </div>
+</div>
+
+<div class="card wide">
+  <h2>closed trades</h2>
+  <div class="chips" id="filters"></div>
+  <div class="sub" id="tradesum">-</div>
+  <div class="scroll" style="margin-top:8px">
+    <table>
+      <thead><tr><th>closed (UTC)</th><th>side</th><th>contract</th><th>entry&rarr;exit</th><th>reason</th><th>R</th><th>pnl</th><th>equity after</th></tr></thead>
+      <tbody id="trades"><tr><td colspan="8" class="sub">no closed trades yet</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card wide">
+  <h2>chat</h2>
+  <div id="awaiting" class="sub" style="margin-bottom:6px">no questions awaiting</div>
+  <div id="chatlog"></div>
+  <div class="chips" id="chips"></div>
+  <form id="chatform">
+    <input id="chatin" placeholder="ask the bot anything..." autocomplete="off">
+    <button id="send" type="submit">send</button>
+    <div id="sendmsg">instant answers from live state - anything else queues for the Hermes brain (replies on its next cycle, about every 30 minutes)</div>
+  </form>
+</div>
+
+<footer>paper trading only - no real orders - data ~15min delayed (free feeds) - timestamps UTC -
+score = 0.5&middot;return + 0.25&middot;drawdown + 0.25&middot;Sharpe, each vs the goal in goal.yaml -
+equity curve starts at the first trade's starting equity - auto-refresh 15s</footer>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const usd = (x, d=2) => x == null ? '-' : (x < 0 ? '-$' : '$') + Math.abs(x).toFixed(d);
+const num = (x, d=2) => x == null ? '-' : Number(x).toFixed(d);
+const signed = (x, d=2) => x == null ? '-' : (x >= 0 ? '+' : '') + Number(x).toFixed(d);
+const pct = (x, d=2) => x == null ? '-' : (x >= 0 ? '+' : '') + (x * 100).toFixed(d) + '%';
+const rfmt = x => x == null ? '-' : (x >= 0 ? '+' : '') + Number(x).toFixed(2);
+const utc = (ts, withTime=true) => {
+  if (!ts) return '-';
+  const d = new Date(ts * 1000);
+  if (isNaN(d)) return '-';
+  return withTime ? d.toISOString().replace('T',' ').slice(0,16) + 'Z' : d.toISOString().slice(0,10);
+};
+const isoUtc = (iso) => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toISOString().replace('T',' ').slice(0,16) + 'Z';
+};
+const ageTxt = s => s == null ? '?' : s < 60 ? Math.round(s) + 's' : (s / 60 < 60 ? (s / 60).toFixed(1) + 'm' : (s / 3600).toFixed(1) + 'h');
+const fmt = (x, d=2) => x == null ? '-' : Number(x).toFixed(d);
+const float_or = (v, d) => v == null ? d : v;
+
+let ALL_TRADES = [];
+let TRADE_FILTER = 'all';
+let SERVER_NOW = Date.now() / 1000;
+
+function compRow(label, raw, comp) {
+  const w = Math.max(-1, Math.min(1, comp == null ? 0 : comp));
+  const left = 50 + w * 50;
+  const width = Math.abs(w) * 50;
+  return `<div class="comp"><div class="comptop"><span>${label}</span><b>${raw}</b></div>
+  <div class="czbar"><i class="czfill ${w >= 0 ? 'g' : 'r'}" style="left:${left}%;width:${width}%"></i></div>
+  <div class="compval">component ${fmt(comp, 2)} (-1 to +1)</div></div>`;
 }
-tick();setInterval(tick,15000);
-$('chips').innerHTML=CHIPS.map(c=>`<span class="pill" style="cursor:pointer" onclick="sendChat('${c.replace(/'/g,"\\'")}')">${c}</span>`).join('');
-$('send').onclick=()=>sendChat();
-$('chatin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat()});
-refreshChat();setInterval(refreshChat,10000);
+
+function engineRows(e) {
+  const r = [];
+  if (e.lookback) r.push(`lookback ${e.lookback}`);
+  if (e.roc_pct != null) r.push(`ROC ${e.roc_pct}%`);
+  if (e.ema_len) r.push(`ema${e.ema_len}` + (e.htf_len ? ` / htf${e.htf_len}` : ''));
+  if (e.threshold != null) r.push(`RSI ${e.threshold}`);
+  r.push(`VWAP ${e.use_vwap ? 'on' : 'off'}`);
+  if (e.no_lunch != null) r.push(`no-lunch ${e.no_lunch ? 'on' : 'off'}`);
+  return r;
+}
+
+function renderChart(points) {
+  const wrap = $('chartwrap');
+  if (!points || points.length < 2) {
+    wrap.innerHTML = '<div class="sub">not enough closed trades for a curve yet</div>';
+    $('chartlegend').textContent = '';
+    return;
+  }
+  const W = 820, H = 250, pad = {l: 54, r: 14, t: 14, b: 26};
+  const plotW = W - pad.l - pad.r, plotH = H - pad.t - pad.b;
+  const eqs = points.map(p => p.eq);
+  const goalLine = points[0].eq * 1.10;
+  let min = Math.min(...eqs, points[0].eq);
+  let max = Math.max(...eqs, goalLine);
+  if (max - min < 1) { min -= 1; max += 1; }
+  const padY = (max - min) * 0.12;
+  min -= padY; max += padY;
+  const y = v => pad.t + plotH - ((v - min) / (max - min)) * plotH;
+  const x = i => pad.l + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
+  const nice = v => '$' + (Math.round(v) >= 1000 ? (v / 1000).toFixed(1) + 'k' : Math.round(v));
+  let grid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = min + (max - min) * i / 4;
+    grid += `<line x1="${pad.l}" y1="${y(v).toFixed(1)}" x2="${W - pad.r}" y2="${y(v).toFixed(1)}" stroke="#1f2735" stroke-width="1"/>` +
+      `<text x="${pad.l - 8}" y="${(y(v) + 4).toFixed(1)}" fill="#8b98a9" font-size="11" text-anchor="end">${nice(v)}</text>`;
+  }
+  const area = points.map((p, i) => `${x(i).toFixed(1)},${y(p.eq).toFixed(1)}`).join(' ');
+  const baseY = y(points[0].eq), goalY = y(goalLine);
+  const dots = points.map((p, i) => {
+    const tip = `${utc(p.ts)} · $${p.eq.toFixed(2)}${p.label ? ' · ' + esc(p.label) : ''}`;
+    return `<circle cx="${x(i).toFixed(1)}" cy="${y(p.eq).toFixed(1)}" r="2.4" fill="#58a6ff"><title>${tip}</title></circle>`;
+  }).join('');
+  const last = points[points.length - 1];
+  const svg = `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="equity curve">
+    <line x1="${pad.l}" y1="${baseY}" x2="${W - pad.r}" y2="${baseY}" stroke="#d29922" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="${W - pad.r}" y="${(baseY - 6).toFixed(1)}" fill="#d29922" font-size="11" text-anchor="end">start $${points[0].eq.toFixed(2)}</text>
+    <line x1="${pad.l}" y1="${goalY}" x2="${W - pad.r}" y2="${goalY}" stroke="#3fb950" stroke-width="1" stroke-dasharray="2 5" opacity=".7"/>
+    <text x="${W - pad.r}" y="${(goalY - 6).toFixed(1)}" fill="#3fb950" font-size="11" text-anchor="end">+10% goal</text>
+    ${grid}
+    <polygon points="${pad.l},${y(min)} ${area} ${W - pad.r},${y(min)}" fill="#58a6ff" opacity=".10"/>
+    <polyline points="${area}" fill="none" stroke="#58a6ff" stroke-width="2" stroke-linejoin="round"/>
+    ${dots}
+    <circle cx="${x(points.length - 1)}" cy="${y(last.eq)}" r="4" fill="#e6edf3"><title>current $${last.eq.toFixed(2)}</title></circle>
+    <text x="${pad.l}" y="${H - 6}" fill="#8b98a9" font-size="11">open</text>
+    <text x="${W - pad.r}" y="${H - 6}" fill="#8b98a9" font-size="11" text-anchor="end">${utc(last.ts, false)}</text>
+  </svg>`;
+  let peak = -Infinity;
+  const dds = points.map(p => { peak = Math.max(peak, p.eq); return (p.eq - peak) / peak; });
+  const minDd = Math.min(0, ...dds);
+  const ddMax = Math.max(0.02, -minDd);
+  const dW = 820, dH = 64, dpad = {l: 54, r: 14, t: 8, b: 18};
+  const dpW = dW - dpad.l - dpad.r, dpH = dH - dpad.t - dpad.b;
+  const dy = v => dpad.t + dpH - ((-v / ddMax) * dpH);
+  const ddArea = dds.map((v, i) => `${pad.l + (i / (points.length - 1 || 1)) * dpW},${dy(v)}`).join(' ');
+  let ddgrid = '';
+  for (let i = 0; i <= 4; i++) {
+    const v = -ddMax * i / 4;
+    ddgrid += `<line x1="${pad.l}" y1="${dy(v).toFixed(1)}" x2="${dW - dpad.r}" y2="${dy(v).toFixed(1)}" stroke="#1f2735" stroke-width="1"/>` +
+      `<text x="${pad.l - 8}" y="${(dy(v) + 4).toFixed(1)}" fill="#8b98a9" font-size="10" text-anchor="end">${(v * 100).toFixed(0)}%</text>`;
+  }
+  const ddSvg = `<svg class="spark" viewBox="0 0 ${dW} ${dH}" preserveAspectRatio="xMidYMid meet" style="margin-top:6px" aria-label="drawdown">
+    ${ddgrid}
+    <line x1="${pad.l}" y1="${dy(0)}" x2="${dW - dpad.r}" y2="${dy(0)}" stroke="#8b98a9" stroke-width="1"/>
+    <polygon points="${pad.l},${dy(0)} ${ddArea} ${dW - dpad.r},${dy(0)}" fill="#f85149" opacity=".18"/>
+    <polyline points="${ddArea}" fill="none" stroke="#f85149" stroke-width="1.4"/>
+    <text x="${pad.l}" y="${dH - 4}" fill="#8b98a9" font-size="10">drawdown from peak</text>
+  </svg>`;
+  wrap.innerHTML = svg + ddSvg;
+  $('chartlegend').textContent = `last point ${utc(last.ts)} · max drawdown ${(Math.min(...dds) * 100).toFixed(2)}% · ${points.length} points`;
+  const tip = document.createElement('div');
+  tip.className = 'tooltip';
+  tip.style.display = 'none';
+  wrap.appendChild(tip);
+  const svgEl = wrap.querySelector('svg');
+  svgEl.addEventListener('mousemove', ev => {
+    const r = svgEl.getBoundingClientRect();
+    const mx = (ev.clientX - r.left) / r.width * W;
+    const i = Math.max(0, Math.min(points.length - 1, Math.round((mx - pad.l) / plotW * (points.length - 1))));
+    const p = points[i];
+    tip.style.display = 'block';
+    tip.style.left = (x(i) / W * 100).toFixed(2) + '%';
+    tip.style.top = '4px';
+    tip.textContent = `${utc(p.ts)} · $${p.eq.toFixed(2)}${p.label ? ' · ' + p.label : ''}`;
+  });
+  svgEl.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+}
+
+function renderTrades() {
+  const all = ALL_TRADES.slice().reverse(); // newest first
+  const reasons = ['all', ...new Set(all.map(t => t.reason || 'other').filter(Boolean))];
+  $('filters').innerHTML = reasons.map(r => `<button class="chip ${TRADE_FILTER === r ? 'on' : ''}" data-filter="${esc(r)}">${esc(r)}</button>`).join('');
+  document.querySelectorAll('#filters .chip').forEach(b => {
+    b.onclick = () => { TRADE_FILTER = b.dataset.filter; renderTrades(); };
+  });
+  const shown = all.filter(t => TRADE_FILTER === 'all' || (t.reason || 'other') === TRADE_FILTER);
+  const st = window.__STATS || {};
+  $('tradesum').innerHTML = `showing ${shown.length} of ${all.length} closed trades · net ${usd(st.net_pnl)} · WR ${st.win_rate != null ? (st.win_rate * 100).toFixed(1) + '%' : '-'} · avg R ${rfmt(st.avg_r)} · PF ${st.profit_factor != null ? Number(st.profit_factor).toFixed(2) : '-'}`;
+  if (!all.length) {
+    $('trades').innerHTML = '<tr><td colspan="8" class="sub">no closed trades yet</td></tr>';
+    return;
+  }
+  $('trades').innerHTML = shown.slice(0, 100).map(t => {
+    const o = t.option || {};
+    const r = t.r;
+    return `<tr><td>${utc(t.closed)}</td>
+    <td class="${t.side === 'long' ? 'g' : 'r'}">${t.side === 'long' ? 'BULL' : 'BEAR'}</td>
+    <td>${o.symbol || t.asset || ''}</td>
+    <td>${num(t.entry_px)} &rarr; ${num(t.exit_px)}</td>
+    <td>${esc(t.reason || '')}</td>
+    <td class="${r != null && r >= 0 ? 'g' : 'r'}">${rfmt(r)}</td>
+    <td class="${(t.pnl || 0) >= 0 ? 'g' : 'r'}">${usd(t.pnl)}</td>
+    <td>${t.equity_after != null ? '$' + Number(t.equity_after).toFixed(2) : '-'}</td></tr>`;
+  }).join('');
+}
+
+function renderChat(msgs, serverNow) {
+  const replied = new Set((msgs || []).filter(m => m.reply_to).map(m => m.reply_to));
+  let awaiting = 0, html = '';
+  (msgs || []).forEach(m => {
+    const role = m.role || 'user';
+    const tag = role === 'brain' ? '<span class="btag blue">[brain]</span>' :
+      role === 'bot' ? '<span class="btag muted">[bot]</span>' : '';
+    html += `<div class="bubble ${esc(role)}">${tag} ${esc(m.text || '')}</div>`;
+    if (role === 'user' && !replied.has(m.id)) {
+      awaiting++;
+      const age = Math.max(0, serverNow - (m.ts || 0));
+      html += `<div class="queued">queued for brain · ${ageTxt(age)} old</div>`;
+    }
+  });
+  $('chatlog').innerHTML = html || '<div class="sub">no messages yet - say hi</div>';
+  $('awaiting').textContent = awaiting ? `${awaiting} question(s) awaiting the brain` : 'no questions awaiting';
+}
+
+function renderAll(s, hyps, trades) {
+  window.__STATS = s.stats || {};
+  SERVER_NOW = s.server_now || Date.now() / 1000;
+  const hb = s.heartbeat || {};
+  const st = s.stats || {};
+  const goal = s.goal || {};
+  const strat = s.strategy || {};
+  const eng = strat.engine || {};
+  const opts = strat.options || {};
+  const refl = s.reflection || {};
+  const fr = s.freshness || {};
+  const tgt = float_or(goal.target_return_30d, 0.10);
+
+  $('subtitle').textContent = `- ${hb.asset || ''} ${hb.instrument || ''} - ${hb.mode || ''} - ${strat.indicator || ''} v${strat.version || ''}`;
+  const age = fr.heartbeat_age_s;
+  const pill = !hb || age == null ? 'down' : age > 900 ? 'stale' : age > 90 ? 'delayed' : 'live';
+  const ps = $('statuspill');
+  ps.textContent = pill;
+  ps.className = 'pill ' + pill;
+  $('statusline').textContent = `tick ${hb.ts ? isoUtc(hb.ts) : '-'} · bar ${hb.last_bar_ts ? utc(hb.last_bar_ts) : '-'} · data ${ageTxt(age)} old`;
+  $('refreshline').textContent = `server now ${utc(SERVER_NOW)} · auto-refresh 15s`;
+
+  if (fr.stale && hb) {
+    const b = $('banner');
+    b.className = 'banner show warn';
+    b.textContent = `worker heartbeat is ${ageTxt(age)} old - data may be stale or the worker may be between ticks.`;
+  } else {
+    $('banner').className = 'banner';
+  }
+
+  $('equity').textContent = usd(hb.equity != null ? hb.equity : st.equity_now);
+  const eqRet = st.equity_return != null ? st.equity_return : 0;
+  $('eqsub').textContent = `${st.n_trades} closed - ${pct(eqRet)} since $${num(st.equity_start, 0)}`;
+  const pct_of_goal = Math.max(0, Math.min(100, (eqRet / tgt) * 100));
+  $('goalbar').style.width = pct_of_goal + '%';
+  $('goalsub').textContent = `target +${(tgt * 100).toFixed(0)}% / 30d - ${pct_of_goal.toFixed(0)}% of the way`;
+
+  const sc = st.score != null ? st.score : 0;
+  $('score').innerHTML = `<span class="${sc >= 0 ? 'g' : 'r'}">${signed(sc, 2)}</span>`;
+  const sp = s.score_parts || {};
+  $('scoreparts').innerHTML =
+    compRow('return', `${(st.realized_return != null ? st.realized_return * 100 : 0).toFixed(2)}% / +${(tgt * 100).toFixed(0)}%`, sp.r) +
+    compRow('drawdown', `${(st.max_drawdown != null ? st.max_drawdown * 100 : 0).toFixed(2)}% / ${((goal.max_drawdown != null ? goal.max_drawdown : 0.08) * 100).toFixed(0)}%`, sp.dd) +
+    compRow('sharpe', `${fmt(st.sharpe, 2)} / ${fmt(goal.min_sharpe != null ? goal.min_sharpe : 1.2, 1)}`, sp.sh) +
+    `<div class="contrib">0.5&middot;${fmt(sp.r, 2)} + 0.25&middot;${fmt(sp.dd, 2)} + 0.25&middot;${fmt(sp.sh, 2)} = <b>${signed(sc, 2)}</b></div>`;
+
+  $('statsbig').textContent = st.win_rate != null ? (st.win_rate * 100).toFixed(0) + '% win' : '-';
+  $('statssub').textContent = `${st.wins || 0}W / ${st.losses || 0}L - net ${usd(st.net_pnl)}`;
+  $('statsminis').innerHTML =
+    `<div class="mini"><span>avg R</span><b>${rfmt(st.avg_r)}</b></div>` +
+    `<div class="mini"><span>total R</span><b>${rfmt(st.total_r)}</b></div>` +
+    `<div class="mini"><span>profit factor</span><b>${st.profit_factor != null ? Number(st.profit_factor).toFixed(2) : '-'}</b></div>` +
+    `<div class="mini"><span>best / worst R</span><b>${rfmt(st.best_r)} / ${rfmt(st.worst_r)}</b></div>` +
+    `<div class="mini"><span>avg hold</span><b>${st.avg_hold_h != null ? Number(st.avg_hold_h).toFixed(1) + 'h' : '-'}</b></div>` +
+    `<div class="mini"><span>peak / trough</span><b>$${num(st.peak_equity)} / $${num(st.trough_equity)}</b></div>`;
+
+  const p = s.position;
+  if (p) {
+    const tag = p.side === 'long' ? 'BULL' : 'BEAR';
+    $('pos').innerHTML = `<span class="${p.side === 'long' ? 'g' : 'r'}">${tag}</span> ${p.opt_type === 'put' ? 'PUT' : 'CALL'} (long premium)`;
+    let lines = `${esc(p.symbol || '')} · ${num(p.qty, 3)} ct @ ${num(p.entry_px)}<br>`;
+    if (p.mark != null) lines += `mark ${num(p.mark)} · ${usd(p.unrealized)} unrealized<br>`;
+    else lines += `mark pending<br>`;
+    lines += `stop ${num(p.stop_px)} · TP ${p.limit_px != null ? num(p.limit_px) : '-'}<br>`;
+    lines += `risk to stop ${usd(p.risk_to_stop)}` + (p.to_tp != null ? ` · to TP ${usd(p.to_tp)}` : '') + `<br>`;
+    lines += `entered ${utc(p.entry_ts)} · open ${ageTxt(p.open_age_s)}` +
+      (p.mark_age_s != null ? ` · mark ${ageTxt(p.mark_age_s)} old` : '');
+    $('posdetail').innerHTML = lines;
+  } else {
+    $('pos').textContent = 'flat';
+    $('posdetail').textContent = 'no open paper position';
+  }
+
+  $('engine').textContent = `${strat.indicator || '-'} v${strat.version || '-'}`;
+  const rows = engineRows(eng);
+  $('stratdetail').innerHTML =
+    (rows.length ? rows.map(esc).join('<br>') + '<br>' : '') +
+    `stop ${num(strat.stop_loss_pct, 1)}% of premium · TP ${fmt(eng.take_profit_rr != null ? eng.take_profit_rr : 2, 2)}R · spend ${num((strat.position_size_r != null ? strat.position_size_r * 100 : 0), 0)}%<br>` +
+    `~${num(opts.moneyness_otm_pct != null ? opts.moneyness_otm_pct : 2.5, 1)}% OTM · min ${opts.min_dte != null ? opts.min_dte : 21} DTE`;
+
+  $('reflect').textContent = refl.due ? 'DUE' : 'not due';
+  $('reflectsub').textContent = `${refl.trades_since != null ? refl.trades_since : 0} closed since last logged / every ${refl.every != null ? refl.every : 5}` +
+    (refl.counter_mismatch ? ` · worker counter ${refl.counter}/${refl.every}` : '');
+  $('reflectbar').style.width = Math.max(0, Math.min(100, ((refl.trades_since || 0) / (refl.every || 5)) * 100)) + '%';
+  const last = refl.last;
+  $('hypo').innerHTML = last
+    ? `${isoUtc(last.ts)} - ${last.variable ? esc(last.variable) + ' ' + esc(last.old) + ' &rarr; ' + esc(last.new) : esc(last.reason || 'no change')}${last.expected ? '<br><span class="muted">expected: ' + esc(last.expected) + '</span>' : ''}`
+    : 'no reflections logged yet';
+  if (refl.counter_mismatch) {
+    $('hypo').innerHTML += `<div class="warnline">worker counter ${refl.counter}/${refl.every} disagrees with the log (${refl.trades_since} since the last logged entry) - the reflection trigger may be stuck.</div>`;
+  }
+  $('reflectionpill').textContent = refl.due ? 'reflection due' : 'reflection ok';
+  $('reflectionpill').className = 'pill ' + (refl.due ? 'delayed' : 'live');
+
+  const hist = (hyps || []).slice().reverse(); // latest first
+  $('histolog').innerHTML = hist.length
+    ? hist.slice(0, 6).map(h => `${isoUtc(h.ts)} - ${h.variable ? esc(h.variable) + ' ' + esc(h.old) + ' &rarr; ' + esc(h.new) : esc(h.reason || h.action || 'no change')}${h.expected ? '<br><span class="muted">expected: ' + esc(h.expected) + '</span>' : ''}<br><span class="muted">score ${fmt(h.stats && h.stats.score, 3)} · ret ${h.stats && h.stats.realized_return != null ? (h.stats.realized_return * 100).toFixed(2) + '%' : '-'} · mdd ${h.stats && h.stats.max_drawdown != null ? (h.stats.max_drawdown * 100).toFixed(2) + '%' : '-'}</span></div>`).join('')
+    : 'no reflections logged yet';
+  const vers = (s.history || []);
+  $('versionlog').innerHTML = vers.length
+    ? '<br><b>versions:</b> ' + vers.map(v => `v${esc(v.version)} (${esc(v.indicator)})`).join(', ')
+    : '<br><b>versions:</b> only the live v' + esc(strat.version) + ' - no prior archive yet';
+
+  renderChart(s.equity_points || []);
+  renderTrades();
+}
+
+async function jget(u) { const r = await fetch(u); return r.json(); }
+
+async function tick() {
+  try {
+    const [s, hyps, tr] = await Promise.all([jget('/api/status'), jget('/api/hypotheses'), jget('/api/trades')]);
+    ALL_TRADES = tr || [];
+    renderAll(s, hyps, ALL_TRADES);
+  } catch (e) {
+    const b = $('banner');
+    b.className = 'banner show err';
+    b.textContent = 'cannot reach worker state: ' + e.message + ' - retrying.';
+  }
+}
+
+async function refreshChat() {
+  try {
+    const msgs = await jget('/api/chat');
+    renderChat(msgs, SERVER_NOW);
+  } catch (e) { /* keep the last chat */ }
+}
+
+async function sendChat(t) {
+  t = (t || $('chatin').value).trim();
+  if (!t) return;
+  $('chatin').value = '';
+  try {
+    const r = await fetch('/api/chat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: t})});
+    const j = await r.json();
+    if (j.error) { alert(j.error); return; }
+    $('sendmsg').textContent = j.queued ? 'queued for the Hermes brain - it replies on its next cycle.' : 'answered instantly from live state.';
+    setTimeout(() => { $('sendmsg').textContent = 'instant answers from live state - anything else queues for the Hermes brain (replies on its next cycle, about every 30 minutes)'; }, 6000);
+    refreshChat();
+  } catch (e) { $('sendmsg').textContent = 'send failed: ' + e.message; }
+}
+
+tick();
+setInterval(tick, 15000);
+refreshChat();
+setInterval(refreshChat, 10000);
+const CHIPS = ['status', 'position', 'trades', 'score', 'performance', 'drawdown', 'strategy', 'why momentum?', 'risk', 'reflection', 'freshness', 'help'];
+$('chips').innerHTML = CHIPS.map(c => `<span class="pill" style="cursor:pointer" onclick="sendChat('${c.replace(/'/g, "\\'")}')">${c}</span>`).join('');
+$('chatform').addEventListener('submit', e => { e.preventDefault(); sendChat(); });
 </script></body></html>"""
 
 
@@ -502,9 +1242,12 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/api/status":
                 self._send(200, json.dumps(status_payload()))
             elif route == "/api/trades":
-                self._send(200, json.dumps(_read_jsonl("trades.jsonl", 50)))
+                stop_pct = float(_load_yaml("strategy.yaml").get("stop_loss_pct", 50.0))
+                self._send(200, json.dumps(_annotate(_read_jsonl("trades.jsonl", 50), stop_pct)))
             elif route == "/api/hypotheses":
                 self._send(200, json.dumps(_read_jsonl("hypotheses.jsonl", 20)))
+            elif route == "/api/history":
+                self._send(200, json.dumps(status_payload()["history"]))
             elif route == "/api/chat":
                 self._send(200, json.dumps(_chat_messages(100)))
             else:
@@ -529,8 +1272,7 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 self._send(400, {"error": "empty message"})
                 return
-            import time as _time
-            now = _time.time()
+            now = time.time()
             while _recent_posts and now - _recent_posts[0] > 60:
                 _recent_posts.pop(0)
             if len(_recent_posts) >= 20:
