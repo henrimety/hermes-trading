@@ -730,96 +730,139 @@ def _ans_who(s, hb, stats):
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hermes-trading</title>
+<title>hermes-trading · paper trading</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Caudex:wght@400;700&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0b0e14;--card:#121722;--border:#1f2735;--fg:#e6edf3;--muted:#8b98a9;
---green:#3fb950;--red:#f85149;--blue:#58a6ff;--accent:#d29922;--amber:#d29922}
+:root{
+  --bg:#f9f6f0;--bg-soft:#f5efe5;--bg-warm:#fdf9f2;--surface:#ffffff;--surface-soft:#fdfcf8;--surface-strong:#f5efe5;
+  --brand:#a4793f;--brand-hover:#8d6232;--brand-pressed:#6e4d27;--brand-deep:#553c1e;--brand-tint:#f5e9d4;
+  --navy:#1f2a44;--navy-deep:#141d33;--navy-soft:rgba(31,42,68,.06);
+  --text:#2a2a2a;--text-strong:#1f2a44;--text-muted:#6a6a6a;--text-soft:#8c8c8c;
+  --border:#e0d9c8;--border-strong:#c8bea8;--border-soft:#f0eadd;
+  --success:#3d8b62;--warning:#c5832e;--danger:#a93535;--info:#1f2a44;
+  --display:"Caudex","Trajan Pro","Times New Roman",Georgia,serif;
+  --body:"Avenir Next","Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,monospace;
+}
 *{box-sizing:border-box;margin:0}
-body{background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;padding:22px;max-width:1280px;margin:0 auto}
-h1{font-size:18px;font-weight:600}h1 span{color:var(--muted);font-weight:400}
-h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
-.grid{display:grid;gap:14px;margin-top:14px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
-.grid.main{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr)}
-.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;min-width:0}
-.card.wide{margin-top:14px}
-.big{font-size:28px;font-weight:700;line-height:1.15}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg);color:var(--text);font:14px/1.55 var(--body);
+  padding:32px;max-width:1280px;margin:0 auto;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+}
+::selection{background:var(--brand-tint);color:var(--navy-deep)}
+h1{font-family:var(--display);font-size:36px;line-height:1.2;font-weight:400;letter-spacing:-.005em;color:var(--navy)}
+h1 span{display:block;font-family:var(--body);font-size:11.5px;font-weight:600;line-height:1.3;letter-spacing:.18em;text-transform:uppercase;color:var(--text-muted);margin-top:8px}
+h2{font-size:11px;line-height:1.2;font-weight:700;letter-spacing:.18em;text-transform:uppercase;color:var(--text-muted);margin-bottom:14px}
+h2.glance-title{font-family:var(--display);font-size:26px;font-weight:400;line-height:1.2;letter-spacing:0;text-transform:none;color:var(--navy);margin-bottom:16px}
+a{color:var(--brand);text-decoration:none}
+a:hover{color:var(--navy)}
+.grid{display:grid;gap:20px;margin-top:20px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.grid.main{grid-template-columns:minmax(0,1.65fr) minmax(0,1fr)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:2px;padding:24px;min-width:0;box-shadow:0 2px 12px rgba(31,42,68,.06)}
+.card.wide{margin-top:20px}
+.big{font-size:32px;font-weight:600;line-height:1.15;color:var(--text-strong);font-variant-numeric:tabular-nums}
 .big.sm{font-size:22px}
-.sub{color:var(--muted);font-size:12px;margin-top:4px}
-.pos{font-size:16px;font-weight:700}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th{color:var(--muted);text-align:left;font-weight:400;padding:5px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
-td{padding:5px 6px;border-bottom:1px solid var(--border);white-space:nowrap}
-tr:hover td{background:#151b27}
-.g{color:var(--green)}.r{color:var(--red)}.muted{color:var(--muted)}
-.bar{height:6px;background:var(--border);border-radius:3px;margin-top:8px;overflow:hidden}
-.bar i{display:block;height:100%;background:var(--accent);transition:width .3s}
-.pill{display:inline-block;padding:2px 9px;border:1px solid var(--border);border-radius:99px;font-size:11px;color:var(--muted);letter-spacing:.04em}
-.pill.live{color:var(--green);border-color:#1d3b26}
-.pill.delayed{color:var(--amber);border-color:#3b321d}
-.pill.stale,.pill.down{color:var(--red);border-color:#3b1d1d}
-.statusbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-top:12px;font-size:12px;color:var(--muted)}
+.sub{color:var(--text-muted);font-size:13px;line-height:1.55;margin-top:6px}
+#strategyplain{color:#4a4238;font-size:13.5px}
+.pos{font-size:16px;font-weight:600;line-height:1.4;color:var(--text-strong)}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px;font-variant-numeric:tabular-nums}
+th{color:var(--text-muted);text-align:left;font-weight:600;font-size:10.5px;letter-spacing:.10em;text-transform:uppercase;padding:10px 8px;border-bottom:1px solid var(--border-strong);white-space:nowrap}
+td{padding:10px 8px;border-bottom:1px solid var(--border-soft);white-space:nowrap;color:var(--text)}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:var(--bg-soft)}
+.g{color:var(--success)}.r{color:var(--danger)}.muted{color:var(--text-muted)}
+.bar{height:6px;background:var(--surface-strong);border-radius:1px;margin-top:12px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--brand);transition:width .3s}
+.pill{display:inline-block;padding:4px 10px;border:1px solid var(--border-strong);border-radius:999px;font-size:10.5px;font-weight:600;line-height:1.2;letter-spacing:.10em;text-transform:uppercase;color:var(--navy);background:var(--surface-strong);white-space:nowrap}
+.pill.live{color:var(--success);border-color:#b9cdbd;background:#f1f6f2}
+.pill.delayed{color:var(--warning);border-color:#dfc49c;background:#fbf3e6}
+.pill.stale,.pill.down{color:var(--danger);border-color:#dcb9b6;background:#faf0ef}
+.statusbar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-content:space-between;margin-top:16px;font-size:12px;color:var(--text-muted)}
 .statusbar .right{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-.banner{display:none;margin-top:12px;padding:10px 12px;border-radius:8px;font-size:13px;border:1px solid}
+.banner{display:none;margin-top:20px;padding:12px 14px;border-radius:2px;font-size:13px;border:1px solid}
 .banner.show{display:block}
-.banner.warn{border-color:#3b321d;background:#1d1a10;color:#e3c87a}
-.banner.err{border-color:#3b1d1d;background:#1d1214;color:#f0a8a2}
-.mini{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:2px 0}
-.mini span{color:var(--muted)}
-.minis{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px;margin-top:10px}
-.minis .mini b{font-variant-numeric:tabular-nums}
-.comp{margin-top:8px}
-.comptop{display:flex;justify-content:space-between;font-size:12px}
-.czbar{position:relative;height:6px;background:var(--border);border-radius:3px;margin:4px 0 2px}
+.banner.warn{border-color:#dfc49c;background:var(--brand-tint);color:var(--brand-deep)}
+.banner.err{border-color:#dcb9b6;background:#faf0ef;color:#7a2f2a}
+.mini{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;padding:3px 0;color:var(--text)}
+.mini span{color:var(--text-muted)}
+.minis{display:grid;grid-template-columns:1fr 1fr;gap:2px 16px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-soft)}
+.minis .mini b{font-variant-numeric:tabular-nums;color:var(--text-strong)}
+.comp{margin-top:12px}
+.comptop{display:flex;justify-content:space-between;gap:10px;font-size:12.5px;color:var(--text)}
+.comptop b{font-variant-numeric:tabular-nums;color:var(--text-strong)}
+.czbar{position:relative;height:6px;background:var(--surface-strong);border-radius:1px;margin:5px 0 3px}
 .czfill{position:absolute;top:0;bottom:0}
-.czfill.g{background:var(--green)}.czfill.r{background:var(--red)}
-.compval{font-size:11px;color:var(--muted)}
-.contrib{font-size:11px;color:var(--muted);margin-top:8px;border-top:1px solid var(--border);padding-top:6px}
+.czfill.g{background:var(--success)}.czfill.r{background:var(--danger)}
+.compval{font-size:11px;color:var(--text-muted)}
+.contrib{font-size:11px;color:var(--text-muted);margin-top:10px;border-top:1px solid var(--border-soft);padding-top:8px}
+.contrib b{color:var(--text-strong)}
 .spark{width:100%;height:auto;display:block}
-.tooltip{position:absolute;pointer-events:none;background:#0b0e14;border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:11px;white-space:nowrap;z-index:5;box-shadow:0 4px 14px rgba(0,0,0,.4)}
-.chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
-.chip{background:var(--border);border:1px solid var(--border);border-radius:99px;padding:3px 10px;font-size:11.5px;color:var(--fg);cursor:pointer}
-.chip:hover{border-color:var(--accent)}
-.chip.on{background:#2a2417;border-color:var(--accent)}
-#chatlog{max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin-bottom:10px;padding:4px 2px}
-.bubble{max-width:82%;border-radius:10px;padding:8px 12px;font-size:13px;white-space:pre-wrap;line-height:1.45}
-.bubble.user{align-self:flex-end;background:var(--border);margin-left:auto}
-.bubble.bot,.bubble.brain{align-self:flex-start;background:#0e131d;border:1px solid var(--border)}
-.btag{font-size:11px;letter-spacing:.04em}
-.btag.blue{color:var(--blue)}.btag.muted{color:var(--muted)}
-.queued{font-size:11px;color:var(--amber);margin:-4px 0 0 12px}
-#chatform{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-#chatin{flex:1;min-width:200px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);padding:9px 11px;font:inherit}
-#send{background:var(--accent);border:0;border-radius:8px;padding:9px 16px;color:#111;font-weight:600;cursor:pointer}
-#sendmsg{font-size:11.5px;color:var(--muted);flex:1 0 100%}
-.scroll{overflow-x:auto}
-footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
-.warnline{font-size:11.5px;color:var(--amber);margin-top:6px}
-.glance{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:6px 18px;margin-top:8px}
-.glance div{font-size:13px;line-height:1.45}
-.glance b{color:var(--fg)}
+.tooltip{position:absolute;pointer-events:none;background:var(--navy-deep);color:var(--bg-warm);border:1px solid var(--navy-deep);border-radius:2px;padding:6px 9px;font-size:11px;line-height:1.4;white-space:nowrap;z-index:5;box-shadow:0 8px 24px rgba(20,29,51,.18)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 14px}
+.chip{background:var(--surface-soft);border:1px solid var(--border-strong);border-radius:999px;padding:6px 12px;font-size:12px;font-weight:600;color:var(--navy);cursor:pointer;transition:border-color .2s,background .2s}
+.chip:hover{border-color:var(--brand);background:var(--bg-warm)}
+.chip.on{background:var(--navy);border-color:var(--navy);color:var(--bg-warm)}
+#chatlog{max-height:340px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;margin-bottom:12px;padding:4px 2px}
+.bubble{max-width:82%;border-radius:2px;padding:9px 12px;font-size:13.5px;line-height:1.5;white-space:pre-wrap;border:1px solid transparent}
+.bubble.user{align-self:flex-end;background:var(--navy);color:var(--bg-warm);border-color:var(--navy)}
+.bubble.bot,.bubble.brain{align-self:flex-start;background:var(--surface);border:1px solid var(--border)}
+.btag{font-size:9.5px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;margin-right:4px}
+.btag.blue{color:var(--brand-hover)}.btag.muted{color:var(--text-muted)}
+.queued{font-size:11px;color:var(--brand-hover);margin:-6px 0 0 12px}
+#chatform{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:4px}
+#chatin{flex:1;min-width:220px;background:var(--surface);border:1px solid var(--border-strong);border-radius:0;color:var(--text);padding:12px 14px;font:inherit;transition:border-color .2s,box-shadow .2s}
+#chatin:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 2px var(--brand-tint)}
+#send{background:var(--brand);border:0;border-radius:0;padding:12px 22px;color:#fff;font:700 12px/1 var(--body);letter-spacing:.10em;text-transform:uppercase;cursor:pointer;transition:background .2s}
+#send:hover{background:var(--brand-hover)}
+#send:focus-visible{outline:2px solid var(--brand-deep);outline-offset:2px}
+#sendmsg{font-size:11.5px;color:var(--text-muted);flex:1 0 100%;margin-top:2px}
+.scroll{overflow-x:auto;scrollbar-width:thin}
+footer{color:var(--text-muted);font-size:11.5px;margin-top:24px;padding-top:18px;border-top:1px solid var(--border);line-height:1.7}
+.warnline{font-size:11.5px;color:var(--brand-hover);margin-top:6px}
+.glance{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:0 28px;margin-top:12px}
+.glance div{font-size:13.5px;line-height:1.55;padding:9px 0;border-bottom:1px solid var(--border-soft);color:var(--text)}
+.glance div:last-child{border-bottom:0}
+.glance b{color:var(--navy);font-weight:600}
+.masthead{padding:28px 0 22px;border-bottom:1px solid var(--border);margin-bottom:20px}
+.eyebrow{font-size:11px;font-weight:700;line-height:1.2;letter-spacing:.20em;text-transform:uppercase;color:var(--brand-hover);margin-bottom:10px}
+.masthead .statusbar{margin-top:16px}
 @media (max-width:760px){
-  body{padding:12px}
+  body{padding:18px}
+  .masthead{padding:20px 0 16px;margin-bottom:16px}
+  h1{font-size:28px}
+  h1 span{font-size:10px;letter-spacing:.14em}
   .grid.main{grid-template-columns:1fr}
   .glance{grid-template-columns:1fr}
+  .card{padding:20px}
   .bubble{max-width:92%}
-  .statusbar{font-size:11px}
+  .statusbar{flex-direction:column;align-items:flex-start;gap:8px}
+  .statusbar .right{justify-content:flex-start}
+  .big{font-size:28px}
+  footer{font-size:11px}
 }
 </style></head><body>
-<h1>hermes-trading <span id="subtitle">- loading</span></h1>
-<div class="statusbar">
-  <div class="right">
-    <span class="pill" id="statuspill">loading</span>
-    <span id="statusline">-</span>
-  </div>
-  <div class="right">
-    <span class="pill" id="reflectionpill">reflection -</span>
-    <span id="refreshline">auto-refresh 15s</span>
+<div class="masthead">
+  <div class="eyebrow">Paper trading console</div>
+  <h1>hermes-trading <span id="subtitle">- loading</span></h1>
+  <div class="statusbar">
+    <div class="right">
+      <span class="pill" id="statuspill">loading</span>
+      <span id="statusline">-</span>
+    </div>
+    <div class="right">
+      <span class="pill" id="reflectionpill">reflection -</span>
+      <span id="refreshline">auto-refresh 15s</span>
+    </div>
   </div>
 </div>
 <div class="banner" id="banner"></div>
 
 <div class="card wide" id="glancecard">
-  <h2>at a glance</h2>
+  <h2 class="glance-title">At a glance</h2>
   <div id="glance" class="glance"></div>
 </div>
 
@@ -970,28 +1013,28 @@ function renderChart(points) {
   let grid = '';
   for (let i = 0; i <= 4; i++) {
     const v = min + (max - min) * i / 4;
-    grid += `<line x1="${pad.l}" y1="${y(v).toFixed(1)}" x2="${W - pad.r}" y2="${y(v).toFixed(1)}" stroke="#1f2735" stroke-width="1"/>` +
-      `<text x="${pad.l - 8}" y="${(y(v) + 4).toFixed(1)}" fill="#8b98a9" font-size="11" text-anchor="end">${nice(v)}</text>`;
+    grid += `<line x1="${pad.l}" y1="${y(v).toFixed(1)}" x2="${W - pad.r}" y2="${y(v).toFixed(1)}" stroke="#e0d9c8" stroke-width="1"/>` +
+      `<text x="${pad.l - 8}" y="${(y(v) + 4).toFixed(1)}" fill="#6a6a6a" font-size="11" text-anchor="end">${nice(v)}</text>`;
   }
   const area = points.map((p, i) => `${x(i).toFixed(1)},${y(p.eq).toFixed(1)}`).join(' ');
   const baseY = y(points[0].eq), goalY = y(goalLine);
   const dots = points.map((p, i) => {
     const tip = `${utc(p.ts)} · $${p.eq.toFixed(2)}${p.label ? ' · ' + esc(p.label) : ''}`;
-    return `<circle cx="${x(i).toFixed(1)}" cy="${y(p.eq).toFixed(1)}" r="2.4" fill="#58a6ff"><title>${tip}</title></circle>`;
+    return `<circle cx="${x(i).toFixed(1)}" cy="${y(p.eq).toFixed(1)}" r="2.4" fill="#a4793f"><title>${tip}</title></circle>`;
   }).join('');
   const last = points[points.length - 1];
   const svg = `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="equity curve">
-    <line x1="${pad.l}" y1="${baseY}" x2="${W - pad.r}" y2="${baseY}" stroke="#d29922" stroke-width="1" stroke-dasharray="4 4"/>
-    <text x="${W - pad.r}" y="${(baseY - 6).toFixed(1)}" fill="#d29922" font-size="11" text-anchor="end">start $${points[0].eq.toFixed(2)}</text>
-    <line x1="${pad.l}" y1="${goalY}" x2="${W - pad.r}" y2="${goalY}" stroke="#3fb950" stroke-width="1" stroke-dasharray="2 5" opacity=".7"/>
-    <text x="${W - pad.r}" y="${(goalY - 6).toFixed(1)}" fill="#3fb950" font-size="11" text-anchor="end">+10% goal</text>
+    <line x1="${pad.l}" y1="${baseY}" x2="${W - pad.r}" y2="${baseY}" stroke="#a4793f" stroke-width="1" stroke-dasharray="4 4"/>
+    <text x="${W - pad.r}" y="${(baseY - 6).toFixed(1)}" fill="#a4793f" font-size="11" text-anchor="end">start $${points[0].eq.toFixed(2)}</text>
+    <line x1="${pad.l}" y1="${goalY}" x2="${W - pad.r}" y2="${goalY}" stroke="#3d8b62" stroke-width="1" stroke-dasharray="2 5" opacity=".7"/>
+    <text x="${W - pad.r}" y="${(goalY - 6).toFixed(1)}" fill="#3d8b62" font-size="11" text-anchor="end">+10% goal</text>
     ${grid}
-    <polygon points="${pad.l},${y(min)} ${area} ${W - pad.r},${y(min)}" fill="#58a6ff" opacity=".10"/>
-    <polyline points="${area}" fill="none" stroke="#58a6ff" stroke-width="2" stroke-linejoin="round"/>
+    <polygon points="${pad.l},${y(min)} ${area} ${W - pad.r},${y(min)}" fill="#1f2a44" opacity=".10"/>
+    <polyline points="${area}" fill="none" stroke="#1f2a44" stroke-width="2" stroke-linejoin="round"/>
     ${dots}
-    <circle cx="${x(points.length - 1)}" cy="${y(last.eq)}" r="4" fill="#e6edf3"><title>current $${last.eq.toFixed(2)}</title></circle>
-    <text x="${pad.l}" y="${H - 6}" fill="#8b98a9" font-size="11">open</text>
-    <text x="${W - pad.r}" y="${H - 6}" fill="#8b98a9" font-size="11" text-anchor="end">${utc(last.ts, false)}</text>
+    <circle cx="${x(points.length - 1)}" cy="${y(last.eq)}" r="4" fill="#1f2a44"><title>current $${last.eq.toFixed(2)}</title></circle>
+    <text x="${pad.l}" y="${H - 6}" fill="#6a6a6a" font-size="11">open</text>
+    <text x="${W - pad.r}" y="${H - 6}" fill="#6a6a6a" font-size="11" text-anchor="end">${utc(last.ts, false)}</text>
   </svg>`;
   let peak = -Infinity;
   const dds = points.map(p => { peak = Math.max(peak, p.eq); return (p.eq - peak) / peak; });
@@ -1004,15 +1047,15 @@ function renderChart(points) {
   let ddgrid = '';
   for (let i = 0; i <= 4; i++) {
     const v = -ddMax * i / 4;
-    ddgrid += `<line x1="${pad.l}" y1="${dy(v).toFixed(1)}" x2="${dW - dpad.r}" y2="${dy(v).toFixed(1)}" stroke="#1f2735" stroke-width="1"/>` +
-      `<text x="${pad.l - 8}" y="${(dy(v) + 4).toFixed(1)}" fill="#8b98a9" font-size="10" text-anchor="end">${(v * 100).toFixed(0)}%</text>`;
+    ddgrid += `<line x1="${pad.l}" y1="${dy(v).toFixed(1)}" x2="${dW - dpad.r}" y2="${dy(v).toFixed(1)}" stroke="#e0d9c8" stroke-width="1"/>` +
+      `<text x="${pad.l - 8}" y="${(dy(v) + 4).toFixed(1)}" fill="#6a6a6a" font-size="10" text-anchor="end">${(v * 100).toFixed(0)}%</text>`;
   }
   const ddSvg = `<svg class="spark" viewBox="0 0 ${dW} ${dH}" preserveAspectRatio="xMidYMid meet" style="margin-top:6px" aria-label="drawdown">
     ${ddgrid}
-    <line x1="${pad.l}" y1="${dy(0)}" x2="${dW - dpad.r}" y2="${dy(0)}" stroke="#8b98a9" stroke-width="1"/>
-    <polygon points="${pad.l},${dy(0)} ${ddArea} ${dW - dpad.r},${dy(0)}" fill="#f85149" opacity=".18"/>
-    <polyline points="${ddArea}" fill="none" stroke="#f85149" stroke-width="1.4"/>
-    <text x="${pad.l}" y="${dH - 4}" fill="#8b98a9" font-size="10">drawdown from peak</text>
+    <line x1="${pad.l}" y1="${dy(0)}" x2="${dW - dpad.r}" y2="${dy(0)}" stroke="#6a6a6a" stroke-width="1"/>
+    <polygon points="${pad.l},${dy(0)} ${ddArea} ${dW - dpad.r},${dy(0)}" fill="#a93535" opacity=".18"/>
+    <polyline points="${ddArea}" fill="none" stroke="#a93535" stroke-width="1.4"/>
+    <text x="${pad.l}" y="${dH - 4}" fill="#6a6a6a" font-size="10">drawdown from peak</text>
   </svg>`;
   wrap.innerHTML = svg + ddSvg;
   $('chartlegend').textContent = `last point ${utc(last.ts)} · max drawdown ${(Math.min(...dds) * 100).toFixed(2)}% · ${points.length} points`;

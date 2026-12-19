@@ -45,6 +45,10 @@ Paper trading only. No orders are ever sent to a broker.
   Instant and brain answers Brain; the chat sits above the closed-trade table.
 - A top **at a glance** panel gives the plain-language account, open position,
   strategy, last trade, review state, and data freshness.
+- Visual language: a Marriott-inspired editorial treatment — warm cream canvas,
+  Caudex display serif, Avenir Next/Helvetica body, gold-bronze accent, 2px
+  radii, and restrained navy-tinted shadows. It keeps the dashboard dense and
+  glanceable rather than adding a marketing hero.
 - JSON API: `/api/status` (heartbeat, freshness, goal, strategy, extended
   stats, score components, equity points, position/mark, reflection log vs
   worker counter, history), `/api/trades` (last 50, oldest → newest, each with
