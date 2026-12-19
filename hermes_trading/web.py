@@ -451,10 +451,10 @@ def _answer(text):
         (("best trade", "top trade", "best winner"), _ans_best),
         (("worst trade", "bottom trade", "worst loser"), _ans_worst),
         (("drawdown", "max dd", "max drawdown", "dd"), _ans_drawdown),
-        (("fresh", "data delay", "data stale", "stale", "heartbeat age", "how old is"), _ans_fresh),
+        (("fresh", "data delay", "data stale", "stale", "heartbeat age", "how old is", "is data current", "data current", "current data"), _ans_fresh),
         (("r multiple", "avg r", "r math", "risk multiple", "what is r"), _ans_r),
         (("pace", "on track", "per 30d", "30d", "annualized"), _ans_pace),
-        (("reflection due", "overdue", "reflect", "hypothesis", "learn", "evolve", "version"), _ans_reflect),
+        (("reflection due", "overdue", "reflect", "reflections", "hypothesis", "learn", "evolve", "version"), _ans_reflect),
         (("today", "today's trade", "today's trades"), _ans_today),
         (("status", "heartbeat", "how is", "how's", "alive", "running"), _ans_status),
         (("position", "holding", "open trade", "current trade"), _ans_position),
@@ -480,11 +480,11 @@ def _answer(text):
 
 def _ans_help(s, hb, stats):
     return ("I'm this bot's console - instant answers from the live state.\n"
-            "Try: 'status' - 'position' - 'trades' - 'score' - 'performance' - "
-            "'drawdown' - 'strategy' - 'why momentum' - 'goal' - 'risk' - "
-            "'reflection' - 'freshness'.\n"
-            "Anything else gets queued for the Hermes brain, which replies on "
-            "its next cycle (about every 30 minutes).")
+            "Try: 'status' - 'position' - 'trades' - 'goal score' - "
+            "'how are we doing?' - 'drawdown' - 'strategy' - 'why momentum?' - "
+            "'risk & size' - 'reflections' - 'is data current?' - 'help'.\n"
+            "Anything else goes to the brain, which replies on its next cycle "
+            "(about a minute).")
 
 
 def _ans_status(s, hb, stats):
@@ -784,7 +784,7 @@ tr:hover td{background:#151b27}
 .bubble{max-width:82%;border-radius:10px;padding:8px 12px;font-size:13px;white-space:pre-wrap;line-height:1.45}
 .bubble.user{align-self:flex-end;background:var(--border);margin-left:auto}
 .bubble.bot,.bubble.brain{align-self:flex-start;background:#0e131d;border:1px solid var(--border)}
-.btag{font-size:10px;letter-spacing:.04em}
+.btag{font-size:11px;letter-spacing:.04em}
 .btag.blue{color:var(--blue)}.btag.muted{color:var(--muted)}
 .queued{font-size:11px;color:var(--amber);margin:-4px 0 0 12px}
 #chatform{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -794,6 +794,16 @@ tr:hover td{background:#151b27}
 .scroll{overflow-x:auto}
 footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
 .warnline{font-size:11.5px;color:var(--amber);margin-top:6px}
+.glance{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:6px 18px;margin-top:8px}
+.glance div{font-size:13px;line-height:1.45}
+.glance b{color:var(--fg)}
+@media (max-width:760px){
+  body{padding:12px}
+  .grid.main{grid-template-columns:1fr}
+  .glance{grid-template-columns:1fr}
+  .bubble{max-width:92%}
+  .statusbar{font-size:11px}
+}
 </style></head><body>
 <h1>hermes-trading <span id="subtitle">- loading</span></h1>
 <div class="statusbar">
@@ -808,6 +818,11 @@ footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
 </div>
 <div class="banner" id="banner"></div>
 
+<div class="card wide" id="glancecard">
+  <h2>at a glance</h2>
+  <div id="glance" class="glance"></div>
+</div>
+
 <div class="grid">
   <div class="card">
     <h2>paper equity</h2>
@@ -819,7 +834,7 @@ footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
   <div class="card">
     <h2>score vs goal</h2>
     <div class="big" id="score">-</div>
-    <div class="sub">composite [-1,+1] - 0.5 return / 0.25 drawdown / 0.25 sharpe</div>
+    <div class="sub">How close the account is to the goal - return, worst drop, and consistency</div>
     <div id="scoreparts" style="margin-top:8px"></div>
   </div>
   <div class="card">
@@ -837,6 +852,7 @@ footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
     <h2>strategy</h2>
     <div class="pos" id="engine">-</div>
     <div class="sub" id="stratdetail">-</div>
+    <div class="sub" id="strategyplain"></div>
   </div>
   <div class="card">
     <h2>reflection loop</h2>
@@ -860,6 +876,18 @@ footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
   </div>
 </div>
 
+<div class="card wide" id="chatcard">
+  <h2>chat</h2>
+  <div id="awaiting" class="sub" style="margin-bottom:6px">no questions waiting</div>
+  <div id="chatlog"></div>
+  <div class="chips" id="chips"></div>
+  <form id="chatform">
+    <input id="chatin" placeholder="ask about the paper account..." autocomplete="off">
+    <button id="send" type="submit">send</button>
+    <div id="sendmsg">instant answers for account questions - anything else goes to the brain (replies within about a minute)</div>
+  </form>
+</div>
+
 <div class="card wide">
   <h2>closed trades</h2>
   <div class="chips" id="filters"></div>
@@ -872,21 +900,7 @@ footer{color:var(--muted);font-size:11px;margin-top:18px;line-height:1.6}
   </div>
 </div>
 
-<div class="card wide">
-  <h2>chat</h2>
-  <div id="awaiting" class="sub" style="margin-bottom:6px">no questions awaiting</div>
-  <div id="chatlog"></div>
-  <div class="chips" id="chips"></div>
-  <form id="chatform">
-    <input id="chatin" placeholder="ask the bot anything..." autocomplete="off">
-    <button id="send" type="submit">send</button>
-    <div id="sendmsg">instant answers from live state - anything else queues for the Hermes brain (replies on its next cycle, about every 30 minutes)</div>
-  </form>
-</div>
-
-<footer>paper trading only - no real orders - data ~15min delayed (free feeds) - timestamps UTC -
-score = 0.5&middot;return + 0.25&middot;drawdown + 0.25&middot;Sharpe, each vs the goal in goal.yaml -
-equity curve starts at the first trade's starting equity - auto-refresh 15s</footer>
+<footer>paper trading only - no real orders - data ~15min delayed (free feeds) - timestamps UTC - refreshes every 15s</footer>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -1053,17 +1067,17 @@ function renderChat(msgs, serverNow) {
   let awaiting = 0, html = '';
   (msgs || []).forEach(m => {
     const role = m.role || 'user';
-    const tag = role === 'brain' ? '<span class="btag blue">[brain]</span>' :
-      role === 'bot' ? '<span class="btag muted">[bot]</span>' : '';
+    const tag = role === 'brain' ? '<span class="btag blue">Brain</span>' :
+      role === 'bot' ? '<span class="btag">Instant</span>' : '';
     html += `<div class="bubble ${esc(role)}">${tag} ${esc(m.text || '')}</div>`;
     if (role === 'user' && !replied.has(m.id)) {
       awaiting++;
       const age = Math.max(0, serverNow - (m.ts || 0));
-      html += `<div class="queued">queued for brain · ${ageTxt(age)} old</div>`;
+      html += `<div class="queued">waiting for the brain (${ageTxt(age)})</div>`;
     }
   });
   $('chatlog').innerHTML = html || '<div class="sub">no messages yet - say hi</div>';
-  $('awaiting').textContent = awaiting ? `${awaiting} question(s) awaiting the brain` : 'no questions awaiting';
+  $('awaiting').textContent = awaiting ? `${awaiting} question(s) waiting for the brain` : 'no questions waiting';
 }
 
 function renderAll(s, hyps, trades) {
@@ -1085,8 +1099,9 @@ function renderAll(s, hyps, trades) {
   const ps = $('statuspill');
   ps.textContent = pill;
   ps.className = 'pill ' + pill;
-  $('statusline').textContent = `tick ${hb.ts ? isoUtc(hb.ts) : '-'} · bar ${hb.last_bar_ts ? utc(hb.last_bar_ts) : '-'} · data ${ageTxt(age)} old`;
-  $('refreshline').textContent = `server now ${utc(SERVER_NOW)} · auto-refresh 15s`;
+  const pageAge = Math.max(0, Math.round(Date.now() / 1000 - SERVER_NOW));
+  $('statusline').textContent = `Updated ${ageTxt(pageAge)} ago · data ${ageTxt(age)} old · last bar ${ageTxt(fr.bar_age_s)} old`;
+  $('refreshline').textContent = 'refreshes every 15s';
 
   if (fr.stale && hb) {
     const b = $('banner');
@@ -1146,8 +1161,15 @@ function renderAll(s, hyps, trades) {
     `stop ${num(strat.stop_loss_pct, 1)}% of premium · TP ${fmt(eng.take_profit_rr != null ? eng.take_profit_rr : 2, 2)}R · spend ${num((strat.position_size_r != null ? strat.position_size_r * 100 : 0), 0)}%<br>` +
     `~${num(opts.moneyness_otm_pct != null ? opts.moneyness_otm_pct : 2.5, 1)}% OTM · min ${opts.min_dte != null ? opts.min_dte : 21} DTE`;
 
-  $('reflect').textContent = refl.due ? 'DUE' : 'not due';
-  $('reflectsub').textContent = `${refl.trades_since != null ? refl.trades_since : 0} closed since last logged / every ${refl.every != null ? refl.every : 5}` +
+  const spPlain = $('strategyplain');
+  if (spPlain) {
+    spPlain.textContent = strat.indicator === 'momentum'
+      ? 'Momentum enters when QQQ has a strong 12-bar move and stays on the same side of VWAP, skipping lunch; stop 50% of premium, target 2R.'
+      : `The active engine is ${strat.indicator}; the parameters are shown below.`;
+  }
+
+  $('reflect').textContent = refl.due ? 'Review due' : 'Up to date';
+  $('reflectsub').textContent = `${refl.trades_since != null ? refl.trades_since : 0} closed since the last review / every ${refl.every != null ? refl.every : 5}` +
     (refl.counter_mismatch ? ` · worker counter ${refl.counter}/${refl.every}` : '');
   $('reflectbar').style.width = Math.max(0, Math.min(100, ((refl.trades_since || 0) / (refl.every || 5)) * 100)) + '%';
   const last = refl.last;
@@ -1155,9 +1177,9 @@ function renderAll(s, hyps, trades) {
     ? `${isoUtc(last.ts)} - ${last.variable ? esc(last.variable) + ' ' + esc(last.old) + ' &rarr; ' + esc(last.new) : esc(last.reason || 'no change')}${last.expected ? '<br><span class="muted">expected: ' + esc(last.expected) + '</span>' : ''}`
     : 'no reflections logged yet';
   if (refl.counter_mismatch) {
-    $('hypo').innerHTML += `<div class="warnline">worker counter ${refl.counter}/${refl.every} disagrees with the log (${refl.trades_since} since the last logged entry) - the reflection trigger may be stuck.</div>`;
+    $('hypo').innerHTML += `<div class="warnline">The worker counter ${refl.counter}/${refl.every} disagrees with the log (${refl.trades_since} since the last review) - the review trigger may be stuck.</div>`;
   }
-  $('reflectionpill').textContent = refl.due ? 'reflection due' : 'reflection ok';
+  $('reflectionpill').textContent = refl.due ? 'review due' : 'up to date';
   $('reflectionpill').className = 'pill ' + (refl.due ? 'delayed' : 'live');
 
   const hist = (hyps || []).slice().reverse(); // latest first
@@ -1168,6 +1190,30 @@ function renderAll(s, hyps, trades) {
   $('versionlog').innerHTML = vers.length
     ? '<br><b>versions:</b> ' + vers.map(v => `v${esc(v.version)} (${esc(v.indicator)})`).join(', ')
     : '<br><b>versions:</b> only the live v' + esc(strat.version) + ' - no prior archive yet';
+
+  const glance = $('glance');
+  if (glance) {
+    const pos = s.position;
+    const lastTrade = ALL_TRADES.length ? ALL_TRADES[ALL_TRADES.length - 1] : null;
+    const reasonMap = {signal_exit: 'signal exit', stop: 'stop', tp: 'target', expiry: 'expiry', session_flat: 'session close'};
+    const lines = [];
+    lines.push(`<div><b>Account:</b> $${num(hb.equity, 2)} · ${pct(st.equity_return)} since $${num(st.equity_start, 0)} · ${st.n_trades} closed · ${st.wins || 0}W/${st.losses || 0}L · net ${usd(st.net_pnl)} · score ${signed(st.score, 2)}</div>`);
+    if (pos) {
+      lines.push(`<div><b>Open:</b> long ${esc(pos.opt_type || 'option')} on ${esc(hb.asset || 'QQQ')} · mark ${num(pos.mark)} · unrealized ${usd(pos.unrealized)} · stop ${num(pos.stop_px)} · target ${num(pos.limit_px)}</div>`);
+    } else {
+      lines.push(`<div><b>Open:</b> flat - no open paper position</div>`);
+    }
+    lines.push(`<div><b>Strategy:</b> v${esc(strat.version)} ${esc(strat.indicator)} · spend ${num((strat.position_size_r || 0) * 100, 0)}% of equity · stop ${num(strat.stop_loss_pct, 0)}% of premium · target ${num(eng.take_profit_rr != null ? eng.take_profit_rr : 2, 1)}R</div>`);
+    if (lastTrade) {
+      const o = lastTrade.option || {};
+      lines.push(`<div><b>Last trade:</b> ${lastTrade.side === 'long' ? 'Long' : 'Short'} ${esc(lastTrade.asset || hb.asset || '')} ${esc(o.opt_type || 'option')} · ${usd(lastTrade.pnl)} · ${esc(reasonMap[lastTrade.reason] || lastTrade.reason || '')}</div>`);
+    } else {
+      lines.push(`<div><b>Last trade:</b> none yet</div>`);
+    }
+    lines.push(`<div><b>Review:</b> ${refl.due ? 'review due' : 'no review due'} · ${refl.trades_since != null ? refl.trades_since : 0} closed since the last review / every ${refl.every || 5} · worker counter ${refl.counter}/${refl.every}</div>`);
+    lines.push(`<div><b>Data:</b> ${fr.stale ? 'stale' : 'fresh'} · heartbeat ${ageTxt(fr.heartbeat_age_s)} old · last bar ${ageTxt(fr.bar_age_s)} old</div>`);
+    glance.innerHTML = lines.map(l => `<div>${l}</div>`).join('');
+  }
 
   renderChart(s.equity_points || []);
   renderTrades();
@@ -1202,8 +1248,8 @@ async function sendChat(t) {
     const r = await fetch('/api/chat', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: t})});
     const j = await r.json();
     if (j.error) { alert(j.error); return; }
-    $('sendmsg').textContent = j.queued ? 'queued for the Hermes brain - it replies on its next cycle.' : 'answered instantly from live state.';
-    setTimeout(() => { $('sendmsg').textContent = 'instant answers from live state - anything else queues for the Hermes brain (replies on its next cycle, about every 30 minutes)'; }, 6000);
+    $('sendmsg').textContent = j.queued ? 'waiting for the brain - it replies within about a minute.' : 'answered instantly from live state.';
+    setTimeout(() => { $('sendmsg').textContent = 'instant answers for account questions - anything else goes to the brain (replies within about a minute)'; }, 6000);
     refreshChat();
   } catch (e) { $('sendmsg').textContent = 'send failed: ' + e.message; }
 }
@@ -1212,7 +1258,7 @@ tick();
 setInterval(tick, 15000);
 refreshChat();
 setInterval(refreshChat, 10000);
-const CHIPS = ['status', 'position', 'trades', 'score', 'performance', 'drawdown', 'strategy', 'why momentum?', 'risk', 'reflection', 'freshness', 'help'];
+const CHIPS = ['status', 'position', 'trades', 'goal score', 'how are we doing?', 'drawdown', 'strategy', 'why momentum?', 'risk & size', 'reflections', 'is data current?', 'help'];
 $('chips').innerHTML = CHIPS.map(c => `<span class="pill" style="cursor:pointer" onclick="sendChat('${c.replace(/'/g, "\\'")}')">${c}</span>`).join('');
 $('chatform').addEventListener('submit', e => { e.preventDefault(); sendChat(); });
 </script></body></html>"""

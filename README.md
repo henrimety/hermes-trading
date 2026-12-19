@@ -41,7 +41,10 @@ Paper trading only. No orders are ever sent to a broker.
 - The chat answers instantly from live state (status, position, trades with R,
   score, performance, drawdown, pace, strategy, risk, reflection, freshness,
   best/worst trade). Unmatched questions queue for the Hermes brain and the
-  panel shows how long each has been waiting.
+  panel shows how long each has been waiting. Instant answers are labelled
+  Instant and brain answers Brain; the chat sits above the closed-trade table.
+- A top **at a glance** panel gives the plain-language account, open position,
+  strategy, last trade, review state, and data freshness.
 - JSON API: `/api/status` (heartbeat, freshness, goal, strategy, extended
   stats, score components, equity points, position/mark, reflection log vs
   worker counter, history), `/api/trades` (last 50, oldest → newest, each with
@@ -53,7 +56,7 @@ Paper trading only. No orders are ever sent to a broker.
   written back into trades.jsonl.
 - The dashboard computes "closed since last logged reflection" from
   hypotheses.jsonl and flags it when that disagrees with the worker's
-  `trades_since_reflection` counter (a stuck counter shows as DUE + a warning
+  `trades_since_reflection` counter (a stuck counter shows as review due + a warning
   rather than silently reading 0/5).
 - The URL is public to anyone who has it (paper-trading data only, no
   secrets). Remove with `railway domain delete 6223e8f0-91a3-4fe5-9d2c-94fceb1b25dc`.
