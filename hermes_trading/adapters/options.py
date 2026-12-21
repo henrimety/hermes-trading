@@ -129,6 +129,8 @@ async def _fetch_yahoo(asset, spot, side=None, otm_pct=0.025, min_dte=21,
                                           otm_pct, min_dte)
     else:
         raise SchemaError("options fetch needs side, or expiry+strike+opt_type")
+    payload.setdefault("source", "yahoo")
+    payload.setdefault("as_of", int(datetime.now(timezone.utc).timestamp()))
     _validate(payload)
     return payload
 
