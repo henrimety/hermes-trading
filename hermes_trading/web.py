@@ -294,6 +294,11 @@ def _position_info(pos):
         "to_tp": round((limit - entry) * qty * mult, 2) if limit else None,
         "open_age_s": round(open_age, 1) if open_age is not None else None,
         "entry_ts": pos.get("entry_ts"),
+        "mark_source": pos.get("last_mark_source"),
+        "mark_as_of": pos.get("last_mark_as_of"),
+        "price_source": pos.get("price_source"),
+        "fill_type": pos.get("fill_type"),
+        "real": bool(pos.get("real", False)),
     }
 
 
@@ -492,9 +497,13 @@ def _ans_status(s, hb, stats):
     age = s.get("freshness", {}).get("heartbeat_age_s")
     age_txt = "?" if age is None else f"{age / 60:.1f}m"
     refl = s.get("reflection", {})
+    src = hb.get("price_source") or "unknown"
+    opt = hb.get("options_source")
+    opt_txt = f" · options {_source_label(opt)}" if opt else ""
     return (f"alive - last tick {hb.get('ts')} (data {age_txt} old)\n"
             f"asset {hb.get('asset')} {hb.get('instrument')} (paper) - "
             f"engine {hb.get('indicator')} on {hb.get('interval')} bars\n"
+            f"data source: {_source_label(src)}{opt_txt}\n"
             f"price {round(hb.get('last_price') or 0, 2)} - RSI {hb.get('rsi')}\n"
             f"position: {pos} - equity ${hb.get('equity')}\n"
             f"{stats['n_trades']} closed trades - reflection "
@@ -534,14 +543,27 @@ def _ans_drawdown(s, hb, stats):
             f"worst trade: {stats['worst_trade']}")
 
 
+def _source_label(src):
+    if src == "public":
+        return "Public real-time quotes/bars"
+    if src == "yahoo-fallback":
+        return "Yahoo fallback (delayed ~15 min) - Public unavailable"
+    if src == "yahoo":
+        return "Yahoo free delayed (~15 min)"
+    return "unknown"
+
+
 def _ans_fresh(s, hb, stats):
     fr = s.get("freshness", {})
     ha, ba = fr.get("heartbeat_age_s"), fr.get("bar_age_s")
     ha_txt = "?" if ha is None else f"{ha / 60:.1f}m"
     ba_txt = "?" if ba is None else f"{ba / 60:.1f}m"
+    src = hb.get("price_source") or "unknown"
+    opt = hb.get("options_source")
+    opt_txt = f" · options {_source_label(opt)}" if opt else ""
     return (f"worker tick {ha_txt} old - last closed bar {ba_txt} old - "
             f"{'STALE' if fr.get('stale') else 'fresh'}\n"
-            f"data source: free delayed feeds (~15 min) - paper only, no live orders")
+            f"data source: {_source_label(src)}{opt_txt} - paper fills, no live orders")
 
 
 def _ans_r(s, hb, stats):
@@ -599,8 +621,9 @@ def _ans_position(s, hb, stats):
     lines = [f"{tag} {p.get('symbol', '')} - {float(p.get('qty') or 0):.3f} contracts "
              f"@ {float(p.get('entry_px') or 0):.2f} ({p.get('opt_type') or 'option'})"]
     if p.get("mark") is not None:
+        src_txt = f" - mark source {p.get('mark_source') or 'unknown'}"
         lines.append(f"mark {float(p['mark']):.2f} - unrealized "
-                     f"${float(p['unrealized'] or 0):+.2f}" +
+                     f"${float(p['unrealized'] or 0):+.2f}" + src_txt +
                      (f" (mark {float(p['mark_age_s']) / 60:.1f}m old)"
                       if p.get("mark_age_s") is not None else ""))
     else:
@@ -611,6 +634,9 @@ def _ans_position(s, hb, stats):
         lines.append(f"SL {float(p.get('stop_px') or 0):.2f} - TP none")
     lines.append(f"risk to stop ${float(p.get('risk_to_stop') or 0):.2f}" +
                  (f" - to TP ${float(p['to_tp']):.2f}" if p.get("to_tp") is not None else ""))
+    if p.get("price_source"):
+        lines.append(f"entry source {p['price_source']} ({p.get('fill_type') or 'paper fill'}); "
+                     f"real={bool(p.get('real'))}")
     lines.append(f"entered {_fmt_ts(p.get('entry_ts'))}" +
                  (f" - open {float(p['open_age_s']) / 3600:.1f}h"
                   if p.get("open_age_s") is not None else ""))
@@ -644,7 +670,9 @@ def _ans_trades(s, hb, stats):
         return "no closed trades yet - the market is closed; entries resume at the next RTH session."
     net = sum(float(t.get("pnl") or 0) for t in trades)
     lines = [f"{stats['n_trades']} closed trades - net ${net:+.2f} - "
-             f"WR {stats['win_rate'] * 100:.1f}% - avg R {stats['avg_r']:+.2f}"]
+             f"WR {stats['win_rate'] * 100:.1f}% - avg R {stats['avg_r']:+.2f}",
+             "all fills are paper; new entries/exits use Public mid when "
+             "configured (historical rows are Yahoo/paper)"]
     for t in trades[:5]:
         lines.append(trade_line(t))
     return "\n".join(lines)
@@ -708,15 +736,20 @@ def _ans_risk(s, hb, stats):
             f"equity on premium per trade\nstop at {st.get('stop_loss_pct')}% of "
             f"premium -> about 10% of equity risked per trade\n"
             f"single-leg long options only (defined risk), TP "
-            f"{(e.get('take_profit_rr') or 2)}R, flatten at session close\n"
-            f"no overnight holds, no real orders - paper only")
+            f"{(e.get('take_profit_rr') or 2)}R, flatten at session close; "
+            f"weekend holds are allowed by the worker now\n"
+            f"paper fills at Public mid or Yahoo fallback mid - no real orders")
 
 
 def _ans_paper(s, hb, stats):
-    return ("no broker anywhere - this is pure paper trading.\nno API keys, no "
-            "order routing; fills are simulated at the option mid on ~15-min "
-            "delayed free data.\nlive mode refuses to start and has no "
-            "execution code - going real would be a deliberate build.")
+    src = hb.get("price_source") or "unknown"
+    opt = hb.get("options_source")
+    opt_txt = f" options: {_source_label(opt)}" if opt else ""
+    return (f"paper execution only - no broker, no API key, no order routing.\n"
+            f"prices: {_source_label(src)}.{opt_txt} fills are simulated at "
+            f"the option mid; trade records stay paper.\n"
+            f"live execution is a separate build - this worker refuses to "
+            f"start with mode != paper.")
 
 
 def _ans_who(s, hb, stats):
@@ -943,7 +976,7 @@ footer{color:var(--text-muted);font-size:11.5px;margin-top:24px;padding-top:18px
   </div>
 </div>
 
-<footer>paper trading only - no real orders - data ~15min delayed (free feeds) - timestamps UTC - refreshes every 15s</footer>
+<footer id="footer">paper fills - prices from the configured source - no live orders - timestamps UTC - refreshes every 15s</footer>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -966,6 +999,12 @@ const isoUtc = (iso) => {
 const ageTxt = s => s == null ? '?' : s < 60 ? Math.round(s) + 's' : (s / 60 < 60 ? (s / 60).toFixed(1) + 'm' : (s / 3600).toFixed(1) + 'h');
 const fmt = (x, d=2) => x == null ? '-' : Number(x).toFixed(d);
 const float_or = (v, d) => v == null ? d : v;
+const dataSourceLabel = src => src === 'public' ? 'Public real-time'
+  : src === 'yahoo-fallback' ? 'Yahoo fallback (delayed)'
+  : src === 'yahoo' ? 'Yahoo free delayed'
+  : (src || '-');
+const versionLabel = v => v == null || v === '' ? '-'
+  : String(v).startsWith('v') ? String(v) : 'v' + String(v);
 
 let ALL_TRADES = [];
 let TRADE_FILTER = 'all';
@@ -1086,7 +1125,7 @@ function renderTrades() {
   });
   const shown = all.filter(t => TRADE_FILTER === 'all' || (t.reason || 'other') === TRADE_FILTER);
   const st = window.__STATS || {};
-  $('tradesum').innerHTML = `showing ${shown.length} of ${all.length} closed trades · net ${usd(st.net_pnl)} · WR ${st.win_rate != null ? (st.win_rate * 100).toFixed(1) + '%' : '-'} · avg R ${rfmt(st.avg_r)} · PF ${st.profit_factor != null ? Number(st.profit_factor).toFixed(2) : '-'}`;
+  $('tradesum').innerHTML = `showing ${shown.length} of ${all.length} closed trades · paper fills · net ${usd(st.net_pnl)} · WR ${st.win_rate != null ? (st.win_rate * 100).toFixed(1) + '%' : '-'} · avg R ${rfmt(st.avg_r)} · PF ${st.profit_factor != null ? Number(st.profit_factor).toFixed(2) : '-'}`;
   if (!all.length) {
     $('trades').innerHTML = '<tr><td colspan="8" class="sub">no closed trades yet</td></tr>';
     return;
@@ -1094,9 +1133,13 @@ function renderTrades() {
   $('trades').innerHTML = shown.slice(0, 100).map(t => {
     const o = t.option || {};
     const r = t.r;
+    const src = t.price_source || t.exit_price_source || '';
+    const mode = t.real === true ? 'real' : 'paper';
+    const badges = `<span class="btag">${mode}</span>` +
+      (src && mode !== 'real' ? ` <span class="btag blue">${esc(src)}</span>` : '');
     return `<tr><td>${utc(t.closed)}</td>
     <td class="${t.side === 'long' ? 'g' : 'r'}">${t.side === 'long' ? 'BULL' : 'BEAR'}</td>
-    <td>${o.symbol || t.asset || ''}</td>
+    <td>${o.symbol || t.asset || ''}${badges ? ' ' + badges : ''}</td>
     <td>${num(t.entry_px)} &rarr; ${num(t.exit_px)}</td>
     <td>${esc(t.reason || '')}</td>
     <td class="${r != null && r >= 0 ? 'g' : 'r'}">${rfmt(r)}</td>
@@ -1136,14 +1179,14 @@ function renderAll(s, hyps, trades) {
   const fr = s.freshness || {};
   const tgt = float_or(goal.target_return_30d, 0.10);
 
-  $('subtitle').textContent = `- ${hb.asset || ''} ${hb.instrument || ''} - ${hb.mode || ''} - ${strat.indicator || ''} v${strat.version || ''}`;
+  $('subtitle').textContent = `- ${hb.asset || ''} ${hb.instrument || ''} - ${hb.mode || ''} - ${strat.indicator || ''} ${versionLabel(strat.version)}`;
   const age = fr.heartbeat_age_s;
   const pill = !hb || age == null ? 'down' : age > 900 ? 'stale' : age > 90 ? 'delayed' : 'live';
   const ps = $('statuspill');
   ps.textContent = pill;
   ps.className = 'pill ' + pill;
   const pageAge = Math.max(0, Math.round(Date.now() / 1000 - SERVER_NOW));
-  $('statusline').textContent = `Updated ${ageTxt(pageAge)} ago · data ${ageTxt(age)} old · last bar ${ageTxt(fr.bar_age_s)} old`;
+  $('statusline').textContent = `Updated ${ageTxt(pageAge)} ago · data ${ageTxt(age)} old · last bar ${ageTxt(fr.bar_age_s)} old · prices ${dataSourceLabel(hb.price_source)}`;
   $('refreshline').textContent = 'refreshes every 15s';
 
   if (fr.stale && hb) {
@@ -1183,9 +1226,10 @@ function renderAll(s, hyps, trades) {
   const p = s.position;
   if (p) {
     const tag = p.side === 'long' ? 'BULL' : 'BEAR';
-    $('pos').innerHTML = `<span class="${p.side === 'long' ? 'g' : 'r'}">${tag}</span> ${p.opt_type === 'put' ? 'PUT' : 'CALL'} (long premium)`;
+    $('pos').innerHTML = `<span class="${p.side === 'long' ? 'g' : 'r'}">${tag}</span> ${p.opt_type === 'put' ? 'PUT' : 'CALL'} (${p.side === 'long' ? 'long premium' : 'short premium'})`;
     let lines = `${esc(p.symbol || '')} · ${num(p.qty, 3)} ct @ ${num(p.entry_px)}<br>`;
-    if (p.mark != null) lines += `mark ${num(p.mark)} · ${usd(p.unrealized)} unrealized<br>`;
+    if (p.mark != null) lines += `mark ${num(p.mark)} · ${usd(p.unrealized)} unrealized` +
+      (p.mark_source ? ` · mark ${dataSourceLabel(p.mark_source)}` : '') + `<br>`;
     else lines += `mark pending<br>`;
     lines += `stop ${num(p.stop_px)} · TP ${p.limit_px != null ? num(p.limit_px) : '-'}<br>`;
     lines += `risk to stop ${usd(p.risk_to_stop)}` + (p.to_tp != null ? ` · to TP ${usd(p.to_tp)}` : '') + `<br>`;
@@ -1197,7 +1241,7 @@ function renderAll(s, hyps, trades) {
     $('posdetail').textContent = 'no open paper position';
   }
 
-  $('engine').textContent = `${strat.indicator || '-'} v${strat.version || '-'}`;
+  $('engine').textContent = `${strat.indicator || '-'} ${versionLabel(strat.version)}`;
   const rows = engineRows(eng);
   $('stratdetail').innerHTML =
     (rows.length ? rows.map(esc).join('<br>') + '<br>' : '') +
@@ -1231,8 +1275,8 @@ function renderAll(s, hyps, trades) {
     : 'no reflections logged yet';
   const vers = (s.history || []);
   $('versionlog').innerHTML = vers.length
-    ? '<br><b>versions:</b> ' + vers.map(v => `v${esc(v.version)} (${esc(v.indicator)})`).join(', ')
-    : '<br><b>versions:</b> only the live v' + esc(strat.version) + ' - no prior archive yet';
+    ? '<br><b>versions:</b> ' + vers.map(v => `${versionLabel(v.version)} (${esc(v.indicator)})`).join(', ')
+    : '<br><b>versions:</b> only the live ' + versionLabel(strat.version) + ' - no prior archive yet';
 
   const glance = $('glance');
   if (glance) {
@@ -1242,11 +1286,12 @@ function renderAll(s, hyps, trades) {
     const lines = [];
     lines.push(`<div><b>Account:</b> $${num(hb.equity, 2)} · ${pct(st.equity_return)} since $${num(st.equity_start, 0)} · ${st.n_trades} closed · ${st.wins || 0}W/${st.losses || 0}L · net ${usd(st.net_pnl)} · score ${signed(st.score, 2)}</div>`);
     if (pos) {
-      lines.push(`<div><b>Open:</b> long ${esc(pos.opt_type || 'option')} on ${esc(hb.asset || 'QQQ')} · mark ${num(pos.mark)} · unrealized ${usd(pos.unrealized)} · stop ${num(pos.stop_px)} · target ${num(pos.limit_px)}</div>`);
+      lines.push(`<div><b>Open:</b> ${pos.side === 'long' ? 'long' : 'short'} ${esc(pos.opt_type || 'option')} on ${esc(hb.asset || 'QQQ')} · mark ${num(pos.mark)} · unrealized ${usd(pos.unrealized)} · stop ${num(pos.stop_px)} · target ${num(pos.limit_px)}` +
+        (pos.mark_source ? ` · mark ${dataSourceLabel(pos.mark_source)}` : '') + `</div>`);
     } else {
       lines.push(`<div><b>Open:</b> flat - no open paper position</div>`);
     }
-    lines.push(`<div><b>Strategy:</b> v${esc(strat.version)} ${esc(strat.indicator)} · spend ${num((strat.position_size_r || 0) * 100, 0)}% of equity · stop ${num(strat.stop_loss_pct, 0)}% of premium · target ${num(eng.take_profit_rr != null ? eng.take_profit_rr : 2, 1)}R</div>`);
+    lines.push(`<div><b>Strategy:</b> ${versionLabel(strat.version)} ${esc(strat.indicator)} · spend ${num((strat.position_size_r || 0) * 100, 0)}% of equity · stop ${num(strat.stop_loss_pct, 0)}% of premium · target ${num(eng.take_profit_rr != null ? eng.take_profit_rr : 2, 1)}R</div>`);
     if (lastTrade) {
       const o = lastTrade.option || {};
       lines.push(`<div><b>Last trade:</b> ${lastTrade.side === 'long' ? 'Long' : 'Short'} ${esc(lastTrade.asset || hb.asset || '')} ${esc(o.opt_type || 'option')} · ${usd(lastTrade.pnl)} · ${esc(reasonMap[lastTrade.reason] || lastTrade.reason || '')}</div>`);
@@ -1254,10 +1299,21 @@ function renderAll(s, hyps, trades) {
       lines.push(`<div><b>Last trade:</b> none yet</div>`);
     }
     lines.push(`<div><b>Review:</b> ${refl.due ? 'review due' : 'no review due'} · ${refl.trades_since != null ? refl.trades_since : 0} closed since the last review / every ${refl.every || 5} · worker counter ${refl.counter}/${refl.every}</div>`);
-    lines.push(`<div><b>Data:</b> ${fr.stale ? 'stale' : 'fresh'} · heartbeat ${ageTxt(fr.heartbeat_age_s)} old · last bar ${ageTxt(fr.bar_age_s)} old</div>`);
+    lines.push(`<div><b>Data:</b> ${fr.stale ? 'stale' : 'fresh'} · ${dataSourceLabel(hb.price_source)}` +
+      (hb.options_source && hb.options_source !== hb.price_source
+        ? ` · options ${dataSourceLabel(hb.options_source)}` : '') +
+      ` · heartbeat ${ageTxt(fr.heartbeat_age_s)} old · last bar ${ageTxt(fr.bar_age_s)} old</div>`);
     glance.innerHTML = lines.map(l => `<div>${l}</div>`).join('');
   }
 
+  const footer = $('footer');
+  if (footer) {
+    footer.textContent = `paper fills - prices ${dataSourceLabel(hb.price_source)}` +
+      (hb.options_source && hb.options_source !== hb.price_source
+        ? ` · options ${dataSourceLabel(hb.options_source)}` : '') +
+      (hb.market_data_warning ? ' · Public unavailable, Yahoo fallback' : '') +
+      ' - no live orders - timestamps UTC - refreshes every 15s';
+  }
   renderChart(s.equity_points || []);
   renderTrades();
 }

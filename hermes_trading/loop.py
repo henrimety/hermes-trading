@@ -124,7 +124,8 @@ def _open_position(asset, side, px, strategy, indicator, rsi_now):
            "dir_sign": 1 if side == "long" else -1, "entry_px": px,
            "entry_ts": _epoch(), "stop_px": stop_px, "limit_px": limit_px,
            "equity_at_entry": equity, "indicator": indicator,
-           "rsi_entry": round(rsi_now, 2) if rsi_now is not None else None}
+           "rsi_entry": round(rsi_now, 2) if rsi_now is not None else None,
+           "price_source": None, "fill_type": "paper_fill", "real": False}
     _write_json("position.json", pos)
     tp = f" TP {limit_px:.2f}" if limit_px else ""
     print(f"[trade] OPEN {side} {pos['qty']} {asset} @ {px:.2f} | SL {stop_px:.2f}{tp}",
@@ -132,7 +133,7 @@ def _open_position(asset, side, px, strategy, indicator, rsi_now):
     return pos
 
 
-def _close_position(pos, px, reason):
+def _close_position(pos, px, reason, price_source=None):
     multiplier = pos.get("multiplier", 1)
     dir_sign = pos.get("dir_sign", 1 if pos["side"] == "long" else -1)
     pnl = (px - pos["entry_px"]) * pos["qty"] * multiplier * dir_sign
@@ -146,7 +147,11 @@ def _close_position(pos, px, reason):
              "pnl_pct": round(pnl / pos["equity_at_entry"], 6),
              "equity_after": round(eq["equity"], 2),
              "indicator": pos["indicator"], "rsi_entry": pos.get("rsi_entry"),
-             "option": pos.get("option")}
+             "option": pos.get("option"),
+             "price_source": pos.get("price_source"),
+             "exit_price_source": price_source,
+             "fill_type": pos.get("fill_type", "paper_mid"),
+             "real": bool(pos.get("real", False))}
     _append_jsonl("trades.jsonl", trade)
     _write_json("position.json", None)
     counters = _read_json("counters.json", {})
@@ -185,6 +190,8 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
     signal = None
     engine_exit = False
     rsi_now = None
+    quote_source = None
+    quote_as_of = None
     new_bar = last["ts"] != counters.get("last_bar_ts", 0)
 
     # universal day-trading guard: any position carried past the session
@@ -228,19 +235,23 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
             # A stale/illiquid chain must not take down the 24/7 worker or
             # its dashboard; skip management and retry on the next tick.
             print(f"[options] management skipped, will retry: {e}", flush=True)
-            return rsi_now
+            return rsi_now, None, None
         mid = quote["mid"]
+        quote_source = quote.get("source")
+        quote_as_of = quote.get("as_of")
         pos["last_mark"] = round(mid, 4)
         pos["last_mark_ts"] = _epoch()
+        pos["last_mark_source"] = quote.get("source")
+        pos["last_mark_as_of"] = quote.get("as_of")
         _write_json("position.json", pos)
         if mid <= pos["stop_px"]:
-            _close_position(pos, mid, "stop")
+            _close_position(pos, mid, "stop", quote.get("source"))
         elif pos.get("limit_px") is not None and mid >= pos["limit_px"]:
-            _close_position(pos, mid, "target")
+            _close_position(pos, mid, "target", quote.get("source"))
         elif int(quote.get("dte", 99)) <= 0:
-            _close_position(pos, mid, "expiry")
+            _close_position(pos, mid, "expiry", quote.get("source"))
         elif engine_exit:
-            _close_position(pos, mid, "signal_exit")
+            _close_position(pos, mid, "signal_exit", quote.get("source"))
     elif signal is not None:
         try:
             quote = await _retry(lambda: options_adapter.fetch(
@@ -248,8 +259,10 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
                 min_dte=min_dte), "options")
         except Exception as e:
             print(f"[options] entry skipped, will retry: {e}", flush=True)
-            return rsi_now
+            return rsi_now, None, None
         mid = quote["mid"]
+        quote_source = quote.get("source")
+        quote_as_of = quote.get("as_of")
         equity = _read_json("equity.json", {"equity": 500.0}).get("equity", 500.0)
         contracts = (equity * spend_frac) / (mid * 100.0)
         if contracts <= 0:
@@ -268,15 +281,20 @@ async def _tick_options(asset, strategy, goal, indicator, bars, last, counters):
                 "option": {"expiry": quote["expiry"], "strike": quote["strike"],
                            "opt_type": quote["opt_type"],
                            "symbol": quote.get("asset")},
+                "price_source": quote.get("source"),
+                "fill_type": "paper_mid",
+                "real": False,
             }
             pos["last_mark"] = round(mid, 4)
             pos["last_mark_ts"] = _epoch()
+            pos["last_mark_source"] = quote.get("source")
+            pos["last_mark_as_of"] = quote.get("as_of")
             _write_json("position.json", pos)
             tp = f" TP {limit_px:.2f}" if limit_px else ""
             print(f"[trade] OPEN {signal} {quote.get('asset')} "
                   f"{contracts:.2f}ct @ {mid:.2f} | SL {stop_px:.2f}{tp}",
                   flush=True)
-    return rsi_now
+    return rsi_now, quote_source, quote_as_of
 
 
 async def tick(asset):
@@ -296,11 +314,14 @@ async def tick(asset):
     counters = _read_json("counters.json", {"ticks": 0, "trades_since_reflection": 0})
     counters["ticks"] = counters.get("ticks", 0) + 1
     rsi_now = None
+    opt_source = None
+    opt_as_of = None
     instrument = goal.get("instrument", "equity")
 
     if instrument == "options":
-        rsi_now = await _tick_options(asset, strategy, goal, indicator, bars,
-                                      last, counters)
+        rsi_now, opt_source, opt_as_of = await _tick_options(
+            asset, strategy, goal, indicator, bars, last, counters
+        )
     elif indicator == "ema_rth":
         cfg = strategy.get("ema_rth") or {}
         A = engines.ema_rth_analyze(bars, cfg)
@@ -387,6 +408,11 @@ async def tick(asset):
         "indicator": indicator, "interval": interval,
         "last_price": last_price,
         "rsi": round(rsi_now, 2) if rsi_now is not None else None,
+        "price_source": px.get("source"),
+        "price_as_of": px.get("as_of"),
+        "options_source": opt_source,
+        "options_as_of": opt_as_of,
+        "market_data_warning": px.get("fallback_reason"),
         "position": _read_json("position.json", None),
         "equity": round(equity, 2),
         "closed_trades": len(read_trades()),

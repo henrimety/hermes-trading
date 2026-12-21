@@ -11,8 +11,10 @@ with ts = bar-OPEN epoch seconds, newest last.
 from __future__ import annotations
 
 import asyncio
+import os
 
 from . import SchemaError
+from . import public as public_api
 
 SCHEMA_VERSION = "1"
 _YAHOO_PERIODS = {"1m": "5d", "2m": "5d", "5m": "30d", "15m": "60d", "1h": "730d"}
@@ -73,6 +75,16 @@ async def _fetch_ccxt(asset, interval):
     }
 
 
+def _public_enabled():
+    return public_api.is_configured()
+
+
+async def _fetch_public(asset, interval):
+    payload = await public_api.fetch_bars(asset, interval)
+    _validate(payload, asset, interval)
+    return payload
+
+
 def _validate(payload, asset, interval):
     if not isinstance(payload, dict):
         raise SchemaError("price payload is not a dict")
@@ -95,6 +107,17 @@ def _validate(payload, asset, interval):
 
 async def fetch(asset, interval="1m"):
     interval = interval if interval in _YAHOO_PERIODS else "1m"
+    if "/" not in asset and _public_enabled():
+        try:
+            return await _fetch_public(asset, interval)
+        except Exception as exc:
+            if os.getenv("MARKET_DATA_FALLBACK", "1") == "0":
+                raise
+            print(f"[price] Public failed, falling back to Yahoo: {exc}", flush=True)
+            payload = await asyncio.to_thread(_fetch_yahoo, asset, interval)
+            payload["source"] = "yahoo-fallback"
+            payload["fallback_reason"] = str(exc)
+            return payload
     if "/" in asset:
         payload = await _fetch_ccxt(asset, interval)
     else:

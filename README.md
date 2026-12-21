@@ -87,7 +87,9 @@ edges are QQQ-specific.
 - `goal.yaml` — operator-locked strategy target (scores are computed against this)
 - `strategy.yaml` — the live strategy; starts at v01, evolves via reflections
 - `history/v{NN}.yaml` — every prior strategy version (never overwritten)
-- `trades.jsonl` — one JSON line per closed paper trade
+- `trades.jsonl` — one JSON line per closed paper trade; new options
+  records include `price_source`/`exit_price_source`, `fill_type`, and
+  `real` (the ledger is never rewritten with live data)
 - `hypotheses.jsonl` — one JSON line per reflection (what changed and why)
 - `position.json`, `equity.json`, `counters.json`, `heartbeat.json` — live worker state
 
@@ -112,11 +114,41 @@ On first boot in a fresh volume, `run.py` self-heals `goal.yaml` /
 
 ## Honest caveats
 
+- Public.com market data is real-time when `PUBLIC_API_SECRET` is set: option
+  quotes/chains and underlying bars come from Public, and the dashboard labels
+  them `Public real-time`. With no key, or with
+  `MARKET_DATA_SOURCE=yahoo`, the worker falls back to free Yahoo data
+  (~15-min delayed). `MARKET_DATA_FALLBACK=0` disables the silent fallback.
 - Yahoo data is free and ~15-min delayed; option fills at the bid/ask mid
   are a paper-mode approximation
+- Public is a market-data source only. Entries/exits remain paper fills at
+  the option mid; the dashboard does not show balances or the API key. Actual
+  Public order placement/execution is a separate build and is not implemented.
 - The 25-delta target is a moneyness proxy; real delta varies with volatility
 - Paper fractional contracts keep risk math exact but overstate what a real
   $500 account can do
 - `stop_loss_pct` means % of **premium** in options mode, % of price in
   equity mode (goal.yaml has no `instrument:` key)
 - Backtest ≠ live. Not financial advice.
+
+## Public.com market data (optional)
+
+The worker reads `PUBLIC_API_SECRET` (Public -> Account Settings -> Security ->
+API). Optionally set `PUBLIC_ACCOUNT_ID` if the account has multiple accounts;
+otherwise the first account with options access is used. Set
+`MARKET_DATA_SOURCE=yahoo` to force the old path, or `MARKET_DATA_FALLBACK=0`
+to fail loudly when Public is configured but unreachable.
+
+Public is used for:
+
+- underlying 5-minute bars (the same WEEK/FIVE_MINUTES historical endpoint),
+- exact option quotes for an open position,
+- option expirations/chains when selecting a new 2.5% OTM contract.
+
+The Public API is free for personal, non-commercial use; the documented limit
+is 10 requests/second per account. The worker ticks every 60 seconds and
+caches the bearer token and account ID, so the steady load is one tick, not
+one token exchange per tick. Public's historical option bars can reconstruct
+historical prices where available, but this worker does not rewrite the
+append-only paper ledger with them; paper records stay paper, and the current
+mark is labeled by its source.

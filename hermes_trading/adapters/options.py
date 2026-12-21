@@ -14,9 +14,11 @@ Two modes:
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import datetime, timezone
 
 from . import SchemaError
+from . import public as public_api
 from ..engines import to_ny  # reuse the NY/DST-safe clock
 
 SCHEMA_VERSION = "1"
@@ -112,7 +114,11 @@ def _validate(payload):
         raise SchemaError("options opt_type must be 'call' or 'put'")
 
 
-async def fetch(asset, spot, side=None, otm_pct=0.025, min_dte=21,
+def _public_enabled():
+    return public_api.is_configured()
+
+
+async def _fetch_yahoo(asset, spot, side=None, otm_pct=0.025, min_dte=21,
                 expiry=None, strike=None, opt_type=None):
     """Pick a new OTM contract (side='long' -> call, 'short' -> put) or
     quote an exact contract (expiry + strike + opt_type)."""
@@ -125,3 +131,34 @@ async def fetch(asset, spot, side=None, otm_pct=0.025, min_dte=21,
         raise SchemaError("options fetch needs side, or expiry+strike+opt_type")
     _validate(payload)
     return payload
+
+
+async def fetch(asset, spot, side=None, otm_pct=0.025, min_dte=21,
+                expiry=None, strike=None, opt_type=None):
+    """Public.com real-time quotes when configured, else the Yahoo fallback.
+
+    Public is a market-data source only; this module never places orders.
+    """
+    if _public_enabled():
+        try:
+            if expiry and strike and opt_type:
+                return await public_api.fetch_option_quote(asset)
+            if side in ("long", "short"):
+                return await public_api.fetch_option_pick(
+                    asset, spot, side, otm_pct, min_dte
+                )
+        except Exception as exc:
+            if os.getenv("MARKET_DATA_FALLBACK", "1") == "0":
+                raise
+            print(f"[options] Public failed, falling back to Yahoo: {exc}",
+                  flush=True)
+            payload = await _fetch_yahoo(asset, spot, side=side,
+                                        otm_pct=otm_pct, min_dte=min_dte,
+                                        expiry=expiry, strike=strike,
+                                        opt_type=opt_type)
+            payload["source"] = "yahoo-fallback"
+            payload["fallback_reason"] = str(exc)
+            return payload
+    return await _fetch_yahoo(asset, spot, side=side, otm_pct=otm_pct,
+                             min_dte=min_dte, expiry=expiry, strike=strike,
+                             opt_type=opt_type)
